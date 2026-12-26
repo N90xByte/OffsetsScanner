@@ -9,12 +9,7 @@ add_library(OffScanner SHARED
     src/scanner.cpp
     src/memory.cpp
     src/output.cpp
-    src/pointer_scan.cpp
-    src/pattern.cpp
     src/veh_trap.cpp
-    src/calibration.cpp
-    src/hot_tracker.cpp
-    src/ce_engine.cpp
 )
 
 target_compile_definitions(OffScanner PRIVATE

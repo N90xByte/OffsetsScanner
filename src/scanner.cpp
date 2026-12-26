@@ -1,71 +1,91 @@
 #include "scanner.h"
-#include "memory.h"
-#include "pattern.h"
+#include "scan_classify.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
-#include <random>
-#include <thread>
-#include <atomic>
-#include <unordered_set>
-#include <array>
 
-static bool IsWritableReadable(const mem::Region& r) {
+// ---------------------------------------------------------------------------
+// OffScanner core: a single sampling pass per cycle, multi-cycle history.
+//
+// The previous design (two passes 200ms apart, 24 per-category scanners)
+// only ever saw a value that changed inside one 200ms window, which a real
+// game rarely does: health moves when you are hit, ammo when you shoot. This
+// design samples every writable region once per cycle, keeps a short history
+// per address, and classifies from the shape of that history.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr size_t kCellTableSlots = 1u << 20;    // 1M slots x 96 B = 96 MB max; load capped at 70% (~730k cells)
+constexpr int    kCellMinSamples  = 3;        // fewer samples than this: cannot classify
+constexpr int    kCellMaxMisses   = 2;        // address gone this many cycles: forget it
+constexpr size_t kMinEvictBatch   = 20000;   // when the table is full, free at least this many slots
+constexpr size_t kPlayerMargin    = 0x100;    // slack around the anchored fields: a player struct keeps its other fields within this of ammo/gold/health
+
+bool IsScannableRegion(const mem::Region& r) {
     if (!(r.protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY))) return false;
     if (r.type != MEM_PRIVATE && r.type != MEM_IMAGE) return false;
-    if (r.size < 0x1000) return false;
-    if (r.size > 0x40000000) return false;
+    if (r.size < 0x1000 || r.size > 0x10000000) return false;
     return true;
 }
 
-static bool IsPlausibleFloat(float f, const FloatRange& rng) {
-    return std::isfinite(f) && f >= rng.lo && f <= rng.hi;
+// Is this word worth tracking at all? Tracking every plausible number in the
+// process fills the table with unrelated data (render buffers, hash tables,
+// random floats) long before the player struct is reached. Only words inside
+// a category's value band are tracked; the history then decides which band.
+bool WorthTracking(float f, int32_t i, bool& plausibleF, bool& plausibleI) {
+    plausibleF = scan::PlausibleFloat(f);
+    plausibleI = scan::PlausibleInt(i);
+    if (!plausibleF && !plausibleI) return false;
+    // Float view inside any band we classify on?
+    const FloatRange bands[] = {
+        kHealthRange, kStaminaRange, kRunSpeedRange, kGameSpeedRange,
+        kPositionRange, kAnglePitch, kAngleYaw, kJumpRange, kStealthRange, kRecoilRange,
+    };
+    if (plausibleF) {
+        for (auto& b : bands) {
+            if (f >= b.lo && f <= b.hi) return true;
+        }
+    }
+    // Int view inside any band? Ammo/gold/health never reach 10 million; the
+    // heap of a real process is full of counters and handles that do, and
+    // tracking them fills the table with noise before the player is reached.
+    if (plausibleI && i <= 10000000) return true;
+    return false;
 }
 
-static std::vector<std::pair<uintptr_t, float>> g_pass1_health;
-static std::vector<std::pair<uintptr_t, float>> g_pass1_stamina;
-static std::vector<std::pair<uintptr_t, int32_t>> g_pass1_gold;
-static std::vector<std::pair<uintptr_t, int32_t>> g_pass1_decrease;
-static std::vector<std::pair<uintptr_t, float>> g_pass1_increase;
-static std::vector<std::pair<uintptr_t, std::array<float, 3>>> g_pass1_position;
-static std::vector<std::pair<uintptr_t, float>> g_pass1_pitch;
-static std::vector<std::pair<uintptr_t, float>> g_pass1_yaw;
-static std::vector<std::pair<uintptr_t, int32_t>> g_pass1_noreload;
-static std::vector<std::pair<uintptr_t, float>> g_pass1_norecoil;
-static std::vector<std::pair<uintptr_t, float>> g_pass1_runspeed;
-static std::vector<std::pair<uintptr_t, float>> g_pass1_stealth;
-static std::mutex g_pass1_mutex;
-
-static void ClearPass1Caches() {
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_health.clear();
-    g_pass1_stamina.clear();
-    g_pass1_gold.clear();
-    g_pass1_decrease.clear();
-    g_pass1_increase.clear();
-    g_pass1_position.clear();
-    g_pass1_pitch.clear();
-    g_pass1_yaw.clear();
-    g_pass1_noreload.clear();
-    g_pass1_norecoil.clear();
-    g_pass1_runspeed.clear();
-    g_pass1_stealth.clear();
-}
+}   // namespace
 
 bool Scanner::Start() {
     if (running_.exchange(true)) return true;
     result_.startedAt = GetTickCount();
+    auto mods = mem::ListModules();
+    if (!mods.empty()) { moduleBase_ = mods[0].base; moduleSize_ = mods[0].size; }
+    result_.mainModuleBase = moduleBase_;
+    result_.mainModuleSize = moduleSize_;
+
+    // Working memory: one reservation for the cell table, one for the chunk
+    // buffer. Both are registered so the sampler skips them.
+    if (!cells_.Init(kCellTableSlots)) { running_.store(false); return false; }
+    readBuf_ = VirtualAlloc(nullptr, kReadChunk, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!readBuf_) { cells_.Destroy(); running_.store(false); return false; }
+    selfAllocs_.push_back(cells_.AllocBase());
+    selfAllocs_.push_back((uintptr_t)readBuf_);
+
     vehScanner_.Install();
+    vehScanner_.RefreshHeapRanges();
     worker_ = std::thread(&Scanner::Worker, this);
     return true;
 }
 
 void Scanner::Stop() {
     if (!running_.exchange(false)) return;
-    hotTracker_.Stop();
     if (worker_.joinable()) worker_.join();
     vehScanner_.Uninstall();
-    ceEngine_.Cleanup();
+    if (readBuf_) { VirtualFree(readBuf_, 0, MEM_RELEASE); readBuf_ = nullptr; }
+    cells_.Destroy();
+    selfAllocs_.clear();
 }
 
 ScanResult Scanner::Snapshot() {
@@ -76,19 +96,23 @@ ScanResult Scanner::Snapshot() {
 void Scanner::Worker() {
     Sleep(1500);
     while (running_.load()) {
-        ScanResult fresh = result_;
+        ScanResult fresh;
+        {
+            std::lock_guard lk(mu_);
+            fresh = result_;
+        }
+        fresh.buckets.clear();
         ScanCycle(fresh);
         {
             std::lock_guard lk(mu_);
             result_ = std::move(fresh);
         }
         if (ShouldStop(result_)) {
+            std::lock_guard lk(mu_);
             result_.allFounded = true;
             break;
         }
-        for (int i = 0; i < (int)(kScanIntervalMs / 50) && running_.load(); ++i) {
-            Sleep(50);
-        }
+        for (int i = 0; i < (int)(kScanIntervalMs / 50) && running_.load(); ++i) Sleep(50);
     }
 }
 
@@ -96,62 +120,27 @@ bool Scanner::ShouldStop(const ScanResult& r) {
     if (r.cycleCount < kMinScanCycles) return false;
     if (r.cycleCount >= kMaxScanCycles) return true;
 
-    size_t total = 0;
     bool allHigh = true;
-    const Category core[] = {
-        Category::Health, Category::Ammo,
-        Category::PositionVec3, Category::ViewMatrix
-    };
+    const Category core[] = { Category::Health, Category::Ammo, Category::PositionVec3 };
     for (auto cat : core) {
         auto it = r.buckets.find(cat);
-        if (it == r.buckets.end() || it->second.candidates.empty()) {
-            allHigh = false;
-            continue;
-        }
+        if (it == r.buckets.end() || it->second.candidates.empty()) { allHigh = false; continue; }
         if (it->second.candidates.front().confidence < 80) allHigh = false;
     }
-    for (auto& b : r.buckets) total += b.second.candidates.size();
-
-    if (total == lastTotalCandidates_) {
-        stableCycles_++;
-    } else {
-        stableCycles_ = 0;
-        lastTotalCandidates_ = total;
+    // Stability is about the winners, not the field: with thousands of
+    // tracked cells the candidate count wobbles every cycle, so a stable
+    // total never happens. The scan is done when the core winners keep their
+    // address for several cycles in a row.
+    size_t sig = 0;
+    for (auto cat : core) {
+        auto it = r.buckets.find(cat);
+        if (it != r.buckets.end() && !it->second.candidates.empty())
+            sig = sig * 1000003u + (size_t)it->second.candidates.front().absolute + (size_t)cat * 31u;
+        else
+            sig = sig * 1000003u + (size_t)cat * 31u + 1u;
     }
-
-    return allHigh && stableCycles_ >= kStableCyclesToStop && total > 0;
-}
-
-void Scanner::ScanRegionPass1(const mem::Region& r, ThreadLocalResults& local) {
-    ScanHealthRangePass1(r, local);
-    ScanStaminaRangePass1(r, local);
-    ScanGoldRangePass1(r, local);
-    ScanDecreaseIntRangePass1(r, local);
-    ScanIncreaseFloatRangePass1(r, local);
-    ScanPositionRangePass1(r, local);
-    ScanPitchRangePass1(r, local);
-    ScanYawRangePass1(r, local);
-    ScanNoReloadRangePass1(r, local);
-    ScanNoRecoilRangePass1(r, local);
-    ScanRunSpeedRangePass1(r, local);
-    ScanStealthRangePass1(r, local);
-    ScanAmmoRange(r, local.buckets[Category::Ammo]);
-    ScanGameSpeedRange(r, local.buckets[Category::GameSpeed]);
-}
-
-void Scanner::ScanRegionPass2(const mem::Region& r, ThreadLocalResults& local) {
-    ScanHealthRangePass2(r, local);
-    ScanStaminaRangePass2(r, local);
-    ScanGoldRangePass2(r, local);
-    ScanDecreaseIntRangePass2(r, local);
-    ScanIncreaseFloatRangePass2(r, local);
-    ScanPositionRangePass2(r, local);
-    ScanPitchRangePass2(r, local);
-    ScanYawRangePass2(r, local);
-    ScanNoReloadRangePass2(r, local);
-    ScanNoRecoilRangePass2(r, local);
-    ScanRunSpeedRangePass2(r, local);
-    ScanStealthRangePass2(r, local);
+    if (sig == lastWinnerSig_) stableCycles_++; else { stableCycles_ = 0; lastWinnerSig_ = sig; }
+    return allHigh && stableCycles_ >= kStableCyclesToStop;
 }
 
 void Scanner::ScanCycle(ScanResult& out) {
@@ -164,1140 +153,335 @@ void Scanner::ScanCycle(ScanResult& out) {
         auto pos = p.find_last_of(L"\\/");
         out.processName = (pos == std::wstring::npos) ? p : p.substr(pos + 1);
     }
-
     if (out.mainModuleBase == 0) {
         auto mods = mem::ListModules();
         uintptr_t selfBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         for (auto& m : mods) {
-            if (m.base == selfBase) {
-                out.mainModuleBase = m.base;
-                out.mainModuleSize = m.size;
-                pointerScanner_.Initialize(m.base, m.size);
-                break;
-            }
+            if (m.base == selfBase) { out.mainModuleBase = m.base; out.mainModuleSize = m.size; break; }
         }
+        moduleBase_ = out.mainModuleBase;
+        moduleSize_ = out.mainModuleSize;
     }
 
-    auto allRegions = mem::ListRegions();
-    std::vector<mem::Region> scanRegions;
-    if (kIncrementalScan && !hotRegions_.empty()) {
-        scanRegions = hotRegions_;
-        std::random_device rd;
-        std::mt19937 rng(rd() ^ (unsigned)out.cycleCount);
-        for (auto& r : allRegions) {
-            if (!IsWritableReadable(r)) continue;
-            if (failedPagesCache_.count(r.base)) continue;
-            bool isHot = false;
-            for (auto& h : hotRegions_) {
-                if (r.base == h.base) { isHot = true; break; }
-            }
-            if (!isHot && (rng() % 4) == 0) scanRegions.push_back(r);
+    // Heap segments come and go; re-snapshot before sampling so this cycle
+    // skips (and never guards) pages that became heap since the last one.
+    vehScanner_.RefreshHeapRanges();
+    if (GetEnvironmentVariableA("OFFSCAN_DEBUG", nullptr, 0))
+        if (FILE* f; fopen_s(&f, "C:\\Users\\Elyas\\AppData\\Local\\Temp\\offscanner_debug.log", "a") == 0 && f) {
+            fprintf(f, "cycle %d: sampling begin (regions=%zu)\n", out.cycleCount, regions_.size()); fclose(f);
         }
-    } else {
-        for (auto& r : allRegions) {
-            if (IsWritableReadable(r)) scanRegions.push_back(r);
+    SampleAllRegions();
+    if (GetEnvironmentVariableA("OFFSCAN_DEBUG", nullptr, 0))
+        if (FILE* f; fopen_s(&f, "C:\\Users\\Elyas\\AppData\\Local\\Temp\\offscanner_debug.log", "a") == 0 && f) {
+            fprintf(f, "cycle %d: sampling end cells=%zu evictions=%zu\n", out.cycleCount, cells_.Size(), tableFullEvictions_); fclose(f);
         }
-    }
+    ClassifyAll(out);
+}
 
-    std::unordered_map<Category, std::vector<Candidate>> fresh;
+bool Scanner::IsSelfMemory(uintptr_t allocBase) const {
+    for (uintptr_t a : selfAllocs_) if (a == allocBase) return true;
+    return false;
+}
 
-    ClearPass1Caches();
+// A 64 KB chunk that is all one repeated 8-byte pattern (zero, -1, or any
+// constant) carries no changing value. Games reserve hundreds of MB like this
+// (untyped pools, cleared buffers); skipping it costs one pass over the
+// buffer and saves a hash lookup per word.
+bool Scanner::ChunkIsUniform(const uint32_t* w, size_t n) const {
+    if (n < 2) return true;
+    const uint64_t first = *(const uint64_t*)w;
+    const uint64_t* q = (const uint64_t*)w;
+    for (size_t i = 1; i < n / 2; ++i) if (q[i] != first) return false;
+    return true;
+}
 
-    {
-        std::vector<ThreadLocalResults> locals(kScanThreads);
-        std::atomic<size_t> nextIdx{0};
-        std::vector<std::thread> threads;
+void Scanner::SampleAllRegions() {
+    // Every tracked cell is "missed" this cycle until the pass sees it again.
+    cells_.ForEachCommitted([](uintptr_t, scan::Cell& c) { ++c.misses; });
 
-        for (int t = 0; t < kScanThreads; ++t) {
-            threads.emplace_back([&, t]() {
-                while (true) {
-                    size_t idx = nextIdx.fetch_add(1);
-                    if (idx >= scanRegions.size()) break;
-                    ScanRegionPass1(scanRegions[idx], locals[t]);
+    regions_ = mem::OwnedRegionTable();
+    // Thread stacks end in a PAGE_GUARD region; every committed region that
+    // directly follows a guard page is therefore a stack and is skipped.
+    std::vector<uintptr_t> stackBases;
+    for (size_t i = 1; i < regions_.size(); ++i)
+        if (regions_[i - 1].protect & PAGE_GUARD) stackBases.push_back(regions_[i].base);
+    std::sort(stackBases.begin(), stackBases.end());
+
+    auto* buf = (uint8_t*)readBuf_;
+    for (const auto& r : regions_) {
+        if (!IsScannableRegion(r)) continue;
+        if (std::binary_search(stackBases.begin(), stackBases.end(), r.base)) continue;
+        // The scanner's own table and buffers. Nothing else is excluded: the
+        // process heap is game memory as far as this pass is concerned.
+        if (IsSelfMemory(r.allocBase)) continue;
+
+        for (size_t off = 0; off + 4 <= r.size; off += kReadChunk) {
+            size_t n = std::min(kReadChunk, r.size - off);
+            size_t got = mem::ReadRegionChunked(r.base + off, buf, n);
+            if (got < 4) continue;
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(buf);
+            const size_t nw = got / 4;
+            if (ChunkIsUniform(w, nw)) continue;
+
+            for (size_t i = 0; i < nw; ++i) {
+                const uint32_t bits = w[i];
+                float f; std::memcpy(&f, &bits, 4);
+                int32_t iv = (int32_t)bits;
+                bool pf, pi;
+                if (!WorthTracking(f, iv, pf, pi)) continue;
+                uintptr_t addr = r.base + off + i * 4;
+                if (scan::Cell* c = cells_.Find(addr)) {
+                    c->Push(f, iv, pf, pi);
+                    c->misses = 0;
+                    continue;
                 }
-            });
-        }
-        for (auto& th : threads) th.join();
-
-        Sleep(200);
-
-        threads.clear();
-        nextIdx.store(0);
-        for (int t = 0; t < kScanThreads; ++t) {
-            threads.emplace_back([&, t]() {
-                while (true) {
-                    size_t idx = nextIdx.fetch_add(1);
-                    if (idx >= scanRegions.size()) break;
-                    ScanRegionPass2(scanRegions[idx], locals[t]);
+                bool inserted = false;
+                scan::Cell* c = cells_.Insert(addr, inserted);
+                if (!c && !tableFullLogged_) {
+                    // Table full: make room once per cycle, not once per word
+                    // (re-running the purge for every remaining word is what
+                    // turns a full table into a hang).
+                    tableFullLogged_ = true;
+                    EvictStale();
+                    c = cells_.Insert(addr, inserted);
                 }
-            });
-        }
-        for (auto& th : threads) th.join();
-
-        for (auto& local : locals) {
-            for (auto& [cat, vec] : local.buckets) {
-                auto& dst = fresh[cat];
-                dst.insert(dst.end(), vec.begin(), vec.end());
-                if (dst.size() > kMaxCandidatesPerCategory * 4) {
-                    dst.resize(kMaxCandidatesPerCategory * 4);
-                }
+                if (c) { c->Push(f, iv, pf, pi); c->misses = 0; }
             }
         }
     }
-
-    ScanViewMatrix(scanRegions, fresh[Category::ViewMatrix]);
-
-    ScanNeighborBools(fresh[Category::Health],
-                      fresh[Category::PositionVec3],
-                      fresh[Category::ViewMatrix],
-                      fresh[Category::GodMode],
-                      fresh[Category::FlyMode],
-                      fresh[Category::JumpHeight],
-                      fresh[Category::Invisible],
-                      fresh[Category::NoFog],
-                      fresh[Category::NoGrass]);
-
-    ScanEnemyESP(fresh[Category::PositionVec3],
-                 fresh[Category::EnemyESP],
-                 out.mainModuleBase);
-
-    for (auto& [cat, vec] : fresh) {
-        std::sort(vec.begin(), vec.end(),
-                  [](const Candidate& a, const Candidate& b) {
-                      return a.confidence > b.confidence;
-                  });
-        if (vec.size() > kMaxCandidatesPerCategory)
-            vec.resize(kMaxCandidatesPerCategory);
-
-        for (auto& c : vec) {
-            calibrator_.Observe(cat, c.lastValue);
-        }
-    }
-
-    MergeWithPrevious(out, fresh);
-
-    out.ceAvailable = ceEngine_.Detect();
-
-    if (out.ceAvailable) {
-        if (!ceRequestSent_ && out.cycleCount == 2) {
-            ceEngine_.RequestHelp(GetCurrentProcessId(), out.mainModuleBase);
-            ceRequestSent_ = true;
-        }
-        DWORD now = GetTickCount();
-        if (ceRequestSent_ && (now - lastCEPoll_) >= kCEPollMs) {
-            auto hints = ceEngine_.ReadResults();
-            if (!hints.empty()) {
-                MergeCEHints(out, hints);
-            }
-            lastCEPoll_ = now;
-        }
-    }
-
-    if (out.cycleCount >= kCalibrationCycles) {
-        for (auto& [cat, bucket] : out.buckets) {
-            auto cal = calibrator_.Get(cat);
-            if (!cal.valid) continue;
-            for (auto& c : bucket.candidates) {
-                if (c.isFloat && (c.lastValue < cal.lo || c.lastValue > cal.hi)) {
-                    c.confidence = std::max(0, c.confidence - 20);
-                    c.note += "; out-of-calibrated-range";
-                }
-            }
-        }
-    }
-
-    {
-        std::vector<HotTarget> targets;
-        for (auto& [cat, bucket] : out.buckets) {
-            for (size_t i = 0; i < std::min<size_t>(4, bucket.candidates.size()); ++i) {
-                auto& c = bucket.candidates[i];
-                if (c.confidence >= kHotTrackerMinConf) {
-                    HotTarget ht;
-                    ht.addr = c.absolute;
-                    ht.category = cat;
-                    ht.isFloat = c.isFloat;
-                    ht.lastValue = c.lastValue;
-                    ht.confidence = c.confidence;
-                    targets.push_back(ht);
-                }
-            }
-        }
-        if (out.cycleCount == 1) {
-            hotTracker_.Start(targets);
-        } else {
-            hotTracker_.UpdateTargets(targets);
-        }
-    }
-
-    hotRegions_.clear();
-    for (auto& [cat, bucket] : out.buckets) {
-        for (size_t i = 0; i < std::min<size_t>(3, bucket.candidates.size()); ++i) {
-            auto& c = bucket.candidates[i];
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQueryEx(mem::OpenTargetProcess(), (LPCVOID)c.absolute,
-                               &mbi, sizeof(mbi))) {
-                mem::Region r;
-                r.base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-                r.size = mbi.RegionSize;
-                r.protect = mbi.Protect;
-                r.type = mbi.Type;
-                bool exists = false;
-                for (auto& h : hotRegions_) {
-                    if (h.base == r.base) { exists = true; break; }
-                }
-                if (!exists) hotRegions_.push_back(r);
-                if (hotRegions_.size() >= kMaxHotRegions) break;
-            }
-        }
-        if (hotRegions_.size() >= kMaxHotRegions) break;
-    }
-
-    if (out.cycleCount % 5 == 0 && vehScanner_.Install()) {
-        for (auto& [cat, bucket] : out.buckets) {
-            for (size_t i = 0; i < std::min<size_t>(2, bucket.candidates.size()); ++i) {
-                uintptr_t page = bucket.candidates[i].absolute & ~0xFFFull;
-                vehScanner_.WatchPage(page);
-            }
-        }
-    }
-
-    auto hotSnap = hotTracker_.Snapshot();
-    for (auto& ht : hotSnap) {
-        for (auto& [cat, bucket] : out.buckets) {
-            for (auto& c : bucket.candidates) {
-                if (c.absolute == ht.addr && c.confidence < ht.confidence) {
-                    c.confidence = ht.confidence;
-                    c.lastValue = ht.lastValue;
-                }
-            }
-        }
-    }
-
-    for (auto& [cat, bucket] : out.buckets) {
-        for (auto& c : bucket.candidates) {
-            if (c.offset == 0) c.offset = c.absolute - out.mainModuleBase;
-            if (c.confidence > 40) {
-                TrapCheck(c);
-                uintptr_t page = c.absolute & ~0xFFFull;
-                if (vehScanner_.IsTrap(page)) {
-                    c.isTrap = true;
-                    c.confidence = std::max(0, c.confidence - 30);
-                    c.note += "; VEH-TRAP";
-                }
-                if (c.confidence >= kPointerChainMinConf && c.samples >= 2) {
-                    PointerChainCheck(c, out.mainModuleBase, out.mainModuleSize);
-                }
-            }
-        }
-        std::sort(bucket.candidates.begin(), bucket.candidates.end(),
-                  [](const Candidate& a, const Candidate& b) {
-                      return a.confidence > b.confidence;
-                  });
-    }
+    tableFullLogged_ = false;
+    // Forget addresses that disappeared.
+    cells_.EraseIf([](const scan::Cell& c) { return c.misses > kCellMaxMisses; });
+    cellsSeen_ = cells_.Size();
 }
 
-void Scanner::MergeWithPrevious(
-    ScanResult& out,
-    std::unordered_map<Category, std::vector<Candidate>>& fresh) {
-
-    for (auto& [cat, vec] : fresh) {
-        auto& prevBucket = out.buckets[cat];
-
-        for (auto& nw : vec) {
-            for (auto& old : prevBucket.candidates) {
-                if (old.absolute == nw.absolute) {
-                    nw.samples = old.samples + 1;
-                    nw.hits = old.hits + 1;
-                    nw.confidence = std::min(100, nw.confidence + 8);
-                    break;
-                }
-            }
-        }
-
-        for (auto& old : prevBucket.candidates) {
-            bool found = false;
-            for (auto& nw : vec) {
-                if (nw.absolute == old.absolute) { found = true; break; }
-            }
-            if (!found) {
-                old.confidence = std::max(0, old.confidence - 15);
-                old.samples++;
-                if (old.confidence >= 10) vec.push_back(old);
-            }
-        }
-
-        std::sort(vec.begin(), vec.end(),
-                  [](const Candidate& a, const Candidate& b) {
-                      return a.confidence > b.confidence;
-                  });
-        if (vec.size() > kMaxCandidatesPerCategory)
-            vec.resize(kMaxCandidatesPerCategory);
-
-        prevBucket.candidates = std::move(vec);
-    }
-}
-
-void Scanner::MergeCEHints(ScanResult& out, const std::vector<CEHint>& hints) {
-    for (auto& h : hints) {
-        auto& bucket = out.buckets[h.category];
-        bool found = false;
-        for (auto& c : bucket.candidates) {
-            if (c.absolute == h.absolute) {
-                c.confidence = std::min(100, c.confidence + h.confidence);
-                c.note += "; CE-verified";
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            Candidate c;
-            c.absolute = h.absolute;
-            c.offset = (out.mainModuleBase && h.absolute >= out.mainModuleBase)
-                       ? (h.absolute - out.mainModuleBase) : 0;
-            c.category = h.category;
-            c.confidence = h.confidence;
-            c.samples = 1;
-            c.hits = 1;
-            c.isFloat = (h.category == Category::Health ||
-                         h.category == Category::Stamina);
-            c.lastValue = 0.0;
-            c.note = "CE-hint";
-            bucket.candidates.push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanHealthRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (IsPlausibleFloat(f, kHealthRange)) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_health.insert(g_pass1_health.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanHealthRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_health;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (!IsPlausibleFloat(f2, kHealthRange)) continue;
-
-        int conf = 30;
-        std::string note = "stable";
-        if (f2 < v1 && (v1 - f2) < 500.0f) { conf = 72; note = "decreased"; }
-        else if (std::fabs(f2 - v1) < 0.001f) { conf = 45; note = "stable"; }
-        else if (f2 > v1) { conf = 25; note = "increased"; }
-
-        Candidate c;
-        c.absolute = addr;
-        c.confidence = conf;
-        c.samples = 2;
-        c.hits = (conf >= 72) ? 2 : 1;
-        c.category = Category::Health;
-        c.lastValue = (double)f2;
-        c.isFloat = true;
-        c.note = note;
-        local.buckets[Category::Health].push_back(c);
-    }
-}
-
-void Scanner::ScanStaminaRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (IsPlausibleFloat(f, kStaminaRange)) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_stamina.insert(g_pass1_stamina.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanStaminaRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_stamina;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (!IsPlausibleFloat(f2, kStaminaRange)) continue;
-
-        int conf = 25;
-        std::string note = "stable";
-        if (f2 < v1 && (v1 - f2) < 100.0f) { conf = 65; note = "stamina-like decrease"; }
-        else if (std::fabs(f2 - v1) < 0.001f) { conf = 35; note = "stable"; }
-
-        Candidate c;
-        c.absolute = addr;
-        c.confidence = conf;
-        c.samples = 2;
-        c.hits = (conf >= 65) ? 2 : 1;
-        c.category = Category::Stamina;
-        c.lastValue = (double)f2;
-        c.isFloat = true;
-        c.note = note;
-        local.buckets[Category::Stamina].push_back(c);
-    }
-}
-
-void Scanner::ScanAmmoRange(const mem::Region& r, std::vector<Candidate>& out) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 8) return;
-    for (size_t off = 0; off + 8 <= got; off += 4) {
-        const int32_t* v = reinterpret_cast<const int32_t*>(buf.data() + off);
-        if (CheckIntPairBlock(v)) {
-            Candidate c;
-            c.absolute = r.base + off;
-            c.confidence = 50;
-            c.samples = 1;
-            c.hits = 1;
-            c.category = Category::Ammo;
-            c.lastValue = (double)v[0];
-            c.isFloat = false;
-            c.note = "int pair (cur<=max)";
-            out.push_back(c);
-            if (out.size() >= kMaxCandidatesPerCategory) return;
-        }
-    }
-}
-
-void Scanner::ScanGoldRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, int32_t>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        int32_t v = *reinterpret_cast<int32_t*>(buf.data() + off);
-        if (v > 100 && v < kGoldRange.hi) {
-            local.push_back({r.base + off, v});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_gold.insert(g_pass1_gold.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanGoldRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, int32_t>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_gold;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        int32_t v2 = 0;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &v2, 4, &got) || got != 4) continue;
-        if (v2 > v1) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 58;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::Gold;
-            c.lastValue = (double)v2;
-            c.isFloat = false;
-            c.note = "increasing int";
-            local.buckets[Category::Gold].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanDecreaseIntRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, int32_t>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        int32_t v = *reinterpret_cast<int32_t*>(buf.data() + off);
-        if (v > 0 && v < kGenericInt.hi) {
-            local.push_back({r.base + off, v});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_decrease.insert(g_pass1_decrease.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanDecreaseIntRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, int32_t>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_decrease;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        int32_t v2 = 0;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &v2, 4, &got) || got != 4) continue;
-        if (v2 < v1 && v2 >= 0) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 55;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::DecreaseInt;
-            c.lastValue = (double)v2;
-            c.isFloat = false;
-            c.note = "decreasing int";
-            local.buckets[Category::DecreaseInt].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanIncreaseFloatRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (std::isfinite(f) && f > 0.1f && f < 100000.0f) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_increase.insert(g_pass1_increase.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanIncreaseFloatRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_increase;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (f2 > v1 && (f2 - v1) < 1000.0f) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 52;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::IncreaseFloat;
-            c.lastValue = (double)f2;
-            c.isFloat = true;
-            c.note = "increasing float";
-            local.buckets[Category::IncreaseFloat].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanPositionRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 12) return;
-    std::vector<std::pair<uintptr_t, std::array<float, 3>>> local;
-    for (size_t off = 0; off + 12 <= got; off += 4) {
-        const float* p = reinterpret_cast<const float*>(buf.data() + off);
-        if (CheckPositionBlock(p)) {
-            local.push_back({r.base + off, {p[0], p[1], p[2]}});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_position.insert(g_pass1_position.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanPositionRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, std::array<float, 3>>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_position;
-    }
-    for (auto& [addr, p1] : snapshot) {
-        float x2 = 0, y2 = 0, z2 = 0;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &x2, 4, &got) || got != 4) continue;
-        if (!mem::ReadProcess(addr + 4, &y2, 4, &got) || got != 4) continue;
-        if (!mem::ReadProcess(addr + 8, &z2, 4, &got) || got != 4) continue;
-
-        int changed = 0;
-        if (std::fabs(x2 - p1[0]) > 0.05f) changed++;
-        if (std::fabs(y2 - p1[1]) > 0.05f) changed++;
-        if (std::fabs(z2 - p1[2]) > 0.05f) changed++;
-
-        if (changed >= 2) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 55 + (changed * 10);
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::PositionVec3;
-            c.lastValue = (double)x2;
-            c.isFloat = true;
-            c.note = "vec3 changed " + std::to_string(changed) + "/3";
-            local.buckets[Category::PositionVec3].push_back(c);
-        } else if (changed == 0 && (std::fabs(x2) > 10.0f || std::fabs(y2) > 10.0f)) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 35;
-            c.samples = 2;
-            c.hits = 1;
-            c.category = Category::PositionVec3;
-            c.lastValue = (double)x2;
-            c.isFloat = true;
-            c.note = "vec3 static (player still?)";
-            local.buckets[Category::PositionVec3].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanViewMatrix(const std::vector<mem::Region>& regions,
-                             std::vector<Candidate>& out) {
-    auto matches = patternScanner_.ScanViewMatrixPattern(regions);
-    for (auto& pm : matches) {
-        Candidate c;
-        c.absolute = pm.addr;
-        c.confidence = pm.confidence;
-        c.samples = 1;
-        c.hits = 1;
-        c.category = Category::ViewMatrix;
-        c.lastValue = 0.0;
-        c.isFloat = true;
-        c.note = "pattern-matched 4x4";
-        out.push_back(c);
-        if (out.size() >= kMaxCandidatesPerCategory) return;
-    }
-}
-
-void Scanner::ScanPitchRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (IsPlausibleFloat(f, kAnglePitch)) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_pitch.insert(g_pass1_pitch.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanPitchRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_pitch;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (!IsPlausibleFloat(f2, kAnglePitch)) continue;
-        float delta = std::fabs(f2 - v1);
-        if (delta > 0.3f && delta < 90.0f) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 50;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::AnglePitch;
-            c.lastValue = (double)f2;
-            c.isFloat = true;
-            c.note = "pitch float changed";
-            local.buckets[Category::AnglePitch].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanYawRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (IsPlausibleFloat(f, kAngleYaw) && std::fabs(f) > 90.0f) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_yaw.insert(g_pass1_yaw.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanYawRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_yaw;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (!IsPlausibleFloat(f2, kAngleYaw) || std::fabs(f2) <= 90.0f) continue;
-        float delta = std::fabs(f2 - v1);
-        if (delta > 0.3f && delta < 180.0f) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 50;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::AngleYaw;
-            c.lastValue = (double)f2;
-            c.isFloat = true;
-            c.note = "yaw float changed";
-            local.buckets[Category::AngleYaw].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanNoReloadRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 12) return;
-    std::vector<std::pair<uintptr_t, int32_t>> local;
-    for (size_t off = 4; off + 8 <= got; off += 4) {
-        int32_t v = *reinterpret_cast<int32_t*>(buf.data() + off);
-        if (v >= 1 && v <= 999) {
-            int32_t prev = *reinterpret_cast<int32_t*>(buf.data() + off - 4);
-            int32_t next = *reinterpret_cast<int32_t*>(buf.data() + off + 4);
-            if (prev == 0 || next == 0) {
-                local.push_back({r.base + off, v});
-                if (local.size() >= 512) break;
-            }
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_noreload.insert(g_pass1_noreload.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanNoReloadRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, int32_t>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_noreload;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        int32_t v2 = 0;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &v2, 4, &got) || got != 4) continue;
-        if (v2 >= 1 && v2 <= 999) {
-            int32_t prev = 0, next = 0;
-            if (addr >= 4) mem::ReadProcess(addr - 4, &prev, 4, &got);
-            mem::ReadProcess(addr + 4, &next, 4, &got);
-            if (prev == 0 || next == 0) {
-                Candidate c;
-                c.absolute = addr;
-                c.confidence = 60;
-                c.samples = 2;
-                c.hits = 2;
-                c.category = Category::NoReload;
-                c.lastValue = (double)v2;
-                c.isFloat = false;
-                c.note = "stays>=1 with zero neighbor";
-                local.buckets[Category::NoReload].push_back(c);
-            }
-        }
-    }
-}
-
-void Scanner::ScanNoRecoilRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (IsPlausibleFloat(f, kRecoilRange)) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_norecoil.insert(g_pass1_norecoil.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanNoRecoilRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_norecoil;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (!IsPlausibleFloat(f2, kRecoilRange)) continue;
-        float delta = std::fabs(f2 - v1);
-        if (delta > 0.01f && delta < 5.0f) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 42;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::NoRecoil;
-            c.lastValue = (double)f2;
-            c.isFloat = true;
-            c.note = "recoil-like float oscillating";
-            local.buckets[Category::NoRecoil].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanRunSpeedRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (IsPlausibleFloat(f, kRunSpeedRange)) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_runspeed.insert(g_pass1_runspeed.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanRunSpeedRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_runspeed;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (IsPlausibleFloat(f2, kRunSpeedRange) && std::fabs(f2 - v1) > 0.1f) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 55;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::RunSpeed;
-            c.lastValue = (double)f2;
-            c.isFloat = true;
-            c.note = "speed-like float changed";
-            local.buckets[Category::RunSpeed].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanGameSpeedRange(const mem::Region& r, std::vector<Candidate>& out) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (std::isfinite(f) && f >= 0.5f && f <= 2.0f &&
-            std::fabs(f - 1.0f) < 0.1f) {
-            Candidate c;
-            c.absolute = r.base + off;
-            c.confidence = 45;
-            c.samples = 1;
-            c.hits = 1;
-            c.category = Category::GameSpeed;
-            c.lastValue = (double)f;
-            c.isFloat = true;
-            c.note = "float near 1.0";
-            out.push_back(c);
-            if (out.size() >= kMaxCandidatesPerCategory) return;
-        }
-    }
-}
-
-void Scanner::ScanStealthRangePass1(const mem::Region& r, ThreadLocalResults&) {
-    size_t chunk = std::min<size_t>(r.size, kMaxRegionScanBytes);
-    std::vector<uint8_t> buf(chunk);
-    size_t got = mem::ReadRegionChunked(r.base, buf.data(), chunk);
-    if (got < 4) return;
-    std::vector<std::pair<uintptr_t, float>> local;
-    for (size_t off = 0; off + 4 <= got; off += 4) {
-        float f = *reinterpret_cast<float*>(buf.data() + off);
-        if (IsPlausibleFloat(f, kStealthRange)) {
-            local.push_back({r.base + off, f});
-            if (local.size() >= 512) break;
-        }
-    }
-    std::lock_guard lk(g_pass1_mutex);
-    g_pass1_stealth.insert(g_pass1_stealth.end(), local.begin(), local.end());
-}
-
-void Scanner::ScanStealthRangePass2(const mem::Region&, ThreadLocalResults& local) {
-    std::vector<std::pair<uintptr_t, float>> snapshot;
-    {
-        std::lock_guard lk(g_pass1_mutex);
-        snapshot = g_pass1_stealth;
-    }
-    for (auto& [addr, v1] : snapshot) {
-        float f2 = 0.0f;
-        size_t got = 0;
-        if (!mem::ReadProcess(addr, &f2, 4, &got) || got != 4) continue;
-        if (IsPlausibleFloat(f2, kStealthRange) && std::fabs(f2 - v1) > 0.1f) {
-            Candidate c;
-            c.absolute = addr;
-            c.confidence = 50;
-            c.samples = 2;
-            c.hits = 2;
-            c.category = Category::Stealth;
-            c.lastValue = (double)f2;
-            c.isFloat = true;
-            c.note = "stealth-like float changed";
-            local.buckets[Category::Stealth].push_back(c);
-        }
-    }
-}
-
-void Scanner::ScanNeighborBools(const std::vector<Candidate>& healthCands,
-                                const std::vector<Candidate>& positionCands,
-                                const std::vector<Candidate>& viewMatrixCands,
-                                std::vector<Candidate>& godMode,
-                                std::vector<Candidate>& flyMode,
-                                std::vector<Candidate>& jumpHeight,
-                                std::vector<Candidate>& invisible,
-                                std::vector<Candidate>& noFog,
-                                std::vector<Candidate>& noGrass) {
-    auto hasStructSupport = [](uintptr_t addr,
-                               const std::vector<Candidate>& support) -> int {
-        int count = 0;
-        for (auto& s : support) {
-            uintptr_t dist = (addr > s.absolute) ? (addr - s.absolute) : (s.absolute - addr);
-            if (dist < 64) count++;
-        }
-        return count;
+// Final pass: pin every category to the player struct. The three fields that
+// cannot be mistaken for noise (integer ammo and gold, health with a constant
+// max twin) vote on where the player lives. When at least two of them sit
+// within reach of each other, the window is the span they cover plus a
+// margin on both sides, and every other category keeps only the candidates
+// inside it. The span is measured, not assumed: a struct may keep its angles
+// 0x100 away from its health, and a fixed-size window would cut them off.
+// Angles and speeds look the same in an NPC, a projectile or the heap, so
+// without this they can tie with the player's own copy and win at random.
+// With no agreement the vote is abandoned and nothing is filtered: a wrong
+// anchor is worse than none.
+void Scanner::LockToPlayerStruct(std::unordered_map<Category, std::vector<Candidate>>& fresh) {
+    // Anchors: the top candidate of every category that is hard to fake.
+    // Integer ammo/gold, health with a constant twin, and a resolved vec3 run
+    // (three adjacent floats moving together) do not occur in heap noise by
+    // accident, while a single angle or speed word does.
+    auto top = [&](Category c) -> const Candidate* {
+        auto it = fresh.find(c);
+        return (it != fresh.end() && !it->second.empty()) ? &it->second.front() : nullptr;
     };
+    const Category anchorCats[] = { Category::Ammo, Category::Gold, Category::Health, Category::PositionVec3 };
+    std::vector<const Candidate*> anchors;
+    for (Category c : anchorCats) if (const Candidate* k = top(c)) anchors.push_back(k);
 
-    for (auto& h : healthCands) {
-        if (h.confidence < 50) continue;
-        uint8_t buf[256];
-        size_t got = 0;
-        uintptr_t start = (h.absolute >= 128) ? h.absolute - 128 : 0;
-        if (start == 0) continue;
-        if (!mem::ReadProcess(start, buf, 256, &got) || got != 256) continue;
+    // Find the largest cluster of anchors that fit inside one struct-sized
+    // span. A noise winner sits alone; the real fields agree with each other.
+    size_t bestFirst = 0, bestLast = 0, bestCount = 0;
+    std::sort(anchors.begin(), anchors.end(), [](const Candidate* a, const Candidate* b) { return a->absolute < b->absolute; });
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        size_t j = i;
+        while (j + 1 < anchors.size() && anchors[j + 1]->absolute - anchors[i]->absolute <= 2 * kPlayerMargin) ++j;
+        if (j - i + 1 > bestCount) { bestCount = j - i + 1; bestFirst = i; bestLast = j; }
+    }
+    if (bestCount < 2) return;
 
-        for (int delta = -64; delta <= 64; delta++) {
-            if (delta == 0) continue;
-            int idx = 128 + delta;
-            if (idx < 0 || idx >= 256) continue;
-            uint8_t b = buf[idx];
-            if (b == 0 || b == 1) {
-                uintptr_t addr = h.absolute + delta;
-                if (hasStructSupport(addr, healthCands) + hasStructSupport(addr, positionCands) < 3) continue;
-                Candidate c;
-                c.absolute = addr;
-                c.confidence = (delta >= -16 && delta <= 16) ? 45 : 35;
-                c.samples = 1;
-                c.hits = 1;
-                c.category = (delta >= -16 && delta <= 16) ? Category::GodMode : Category::Invisible;
-                c.lastValue = (double)b;
-                c.isFloat = false;
-                c.note = (delta >= -16 && delta <= 16)
-                         ? "bool near health (struct-supported)"
-                         : "bool farther from health (struct-supported)";
-                if (c.category == Category::GodMode) godMode.push_back(c);
-                else invisible.push_back(c);
+    const uintptr_t bestLo = anchors[bestFirst]->absolute > kPlayerMargin ? anchors[bestFirst]->absolute - kPlayerMargin : 0;
+    const uintptr_t bestHi = anchors[bestLast]->absolute + kPlayerMargin;
+
+    for (auto& [cat, vec] : fresh) {
+        std::vector<Candidate> kept, outside;
+        for (const Candidate& k : vec)
+            (k.absolute >= bestLo && k.absolute <= bestHi ? kept : outside).push_back(k);
+        if (!kept.empty()) { vec.swap(kept); continue; }
+        // Nothing of this category sits in the player window. Reporting the
+        // outsider as if it were found would be a lie; keep it, but demoted,
+        // so the reader can see the field is a guess.
+        for (Candidate& k : outside) k.confidence = k.confidence / 2;
+        if (!outside.empty()) vec.swap(outside);
+    }
+}
+
+// The table is full: drop the cells that carry the least information so
+// addresses from regions not reached yet can still get in. Order matters:
+//  1. young cells that never changed (they have no history to lose),
+//  2. old cells that never changed, unless they sit next to a moving cell
+//     (a max-health/max-ammo twin is constant by nature and must survive).
+// Cells that did change are never evicted.
+void Scanner::EvictStale() {
+    FlatCellMap<scan::Cell>& cells = cells_;
+    // 1. young, never-changed cells: nothing to lose
+    size_t gone = cells_.EraseIf([](const scan::Cell& c) { return c.samples < kCellMinSamples && c.LifeChanges() == 0; });
+    if (gone < kMinEvictBatch) {
+        // 2. old never-changed cells, unless one of their +-4 neighbours moves
+        //    (that constant is the mover's max-value twin and must survive).
+        auto nearMover = [&](uintptr_t k) {
+            for (uintptr_t d : { (uintptr_t)4, (uintptr_t)-4 }) {
+                const scan::Cell* n = cells.Find(k + d);
+                if (n && n->LifeChanges() > 0) return true;
             }
+            return false;
+        };
+        gone += cells_.EraseIfKey([&](uintptr_t k, const scan::Cell& c) {
+            return c.LifeChanges() == 0 && !nearMover(k);
+        });
+    }
+    tableFullEvictions_ += gone;
+}
+
+void Scanner::ClassifyAll(ScanResult& out) {
+    // Pass 1: classify every tracked cell on its own history.
+    std::vector<scan::Scored> hits;
+    hits.reserve(cells_.Size());
+    cells_.ForEachCommitted([&](uintptr_t addr, scan::Cell& c) {
+        if (c.Count() < kCellMinSamples) return;
+        scan::Neighbors nb;
+        nb.minus1 = cells_.Find(addr - 4);
+        nb.plus1  = cells_.Find(addr + 4);
+        nb.plus2  = cells_.Find(addr + 8);
+        scan::Hit h;
+        if (!scan::Classify(addr, c, nb, h)) return;
+        hits.push_back({ h, &c });
+    });
+    std::sort(hits.begin(), hits.end(), [](const scan::Scored& a, const scan::Scored& b) { return a.hit.addr < b.hit.addr; });
+    scan::ResolveVec3Runs(hits);
+
+    // Pass 2: structural score. A real player struct is a cluster: health,
+    // stamina, ammo, gold and position sit within a few dozen bytes of each
+    // other, while a noise word that happens to match one pattern sits alone.
+    // Every classified field of another category within +-0x40 raises the
+    // confidence, so the struct wins over an isolated match with equal history.
+    std::unordered_map<Category, std::vector<Candidate>> fresh;
+    for (size_t i = 0; i < hits.size(); ++i) {
+        int neighbours = 0, before = 0, after = 0;
+        auto coreCat = [](Category c) {
+            switch (c) {
+                case Category::Health: case Category::Stamina: case Category::Ammo:
+                case Category::Gold:   case Category::PositionVec3:
+                case Category::AnglePitch: case Category::AngleYaw: return true;
+                default: return false;
+            }
+        };
+        for (size_t j = i > 0 ? i - 1 : 0; j > 0 && hits[i].hit.addr - hits[j].hit.addr <= 0x40; --j)
+            if (hits[j].hit.cat != hits[i].hit.cat && coreCat(hits[j].hit.cat)) { ++neighbours; ++before; }
+        for (size_t j = i + 1; j < hits.size() && hits[j].hit.addr - hits[i].hit.addr <= 0x40; ++j)
+            if (hits[j].hit.cat != hits[i].hit.cat && coreCat(hits[j].hit.cat)) { ++neighbours; ++after; }
+        int conf = hits[i].hit.conf + std::min(neighbours, 4) * 5;
+        // A lone word is weaker evidence than one inside a cluster, but a
+        // spread-out player struct genuinely has fields with no neighbour
+        // within 0x40, so the penalty is small and never decisive on its own.
+        if (neighbours == 0) conf -= 6;
+        if (conf > 99) conf = 99;
+
+        const auto& c = *hits[i].cell;
+        // A constant fits several speed bands at once; file it under each.
+        Category cats[3]; int ncats = 1;
+        cats[0] = hits[i].hit.cat;
+        if (hits[i].hit.cat == Category::RunSpeed && c.Constant()) {
+            double v = c.Max();
+            ncats = 0;
+            if (v >= kRunSpeedRange.lo && v <= kRunSpeedRange.hi) cats[ncats++] = Category::RunSpeed;
+            if (v >= kGameSpeedRange.lo && v <= kGameSpeedRange.hi) cats[ncats++] = Category::GameSpeed;
+            if (v >= kJumpRange.lo && v <= kJumpRange.hi) cats[ncats++] = Category::JumpHeight;
+        }
+        for (int ci = 0; ci < ncats; ++ci) {
+            Candidate k;
+            k.absolute   = hits[i].hit.addr;
+            k.offset     = (hits[i].hit.addr >= moduleBase_) ? (hits[i].hit.addr - moduleBase_) : hits[i].hit.addr;
+            k.category   = cats[ci];
+            k.confidence = conf;
+            k.structNeighbors = neighbours;
+            k.samples    = (int)c.Count();
+            k.hits       = c.Changes();
+            k.isFloat    = !hits[i].hit.isInt;
+            k.lastValue  = c.Newest();
+            k.history.assign(c.Count(), 0.0);
+            for (size_t n = 0; n < c.Count(); ++n) k.history[n] = c.At(n);
+            fresh[cats[ci]].push_back(std::move(k));
         }
     }
 
-    for (auto& p : positionCands) {
-        if (p.confidence < 50) continue;
-        uint8_t buf[256];
-        size_t got = 0;
-        uintptr_t start = (p.absolute >= 128) ? p.absolute - 128 : 0;
-        if (start == 0) continue;
-        if (!mem::ReadProcess(start, buf, 256, &got) || got != 256) continue;
-
-        for (int delta = -64; delta <= 64; delta++) {
-            if (delta == 0) continue;
-            int idx = 128 + delta;
-            if (idx < 0 || idx >= 256) continue;
-            uint8_t b = buf[idx];
-            if (b == 0 || b == 1) {
-                uintptr_t addr = p.absolute + delta;
-                if (hasStructSupport(addr, positionCands) + hasStructSupport(addr, healthCands) < 3) continue;
-                Candidate c;
-                c.absolute = addr;
-                c.confidence = 45;
-                c.samples = 1;
-                c.hits = 1;
-                c.category = Category::FlyMode;
-                c.lastValue = (double)b;
-                c.isFloat = false;
-                c.note = "bool near position (struct-supported)";
-                flyMode.push_back(c);
-            }
-        }
-
-        for (int delta = -16; delta <= 16; delta += 4) {
-            if (delta == 0) continue;
-            int idx = 128 + delta;
-            if (idx < 0 || idx + 4 > 256) continue;
-            float f = *reinterpret_cast<float*>(buf + idx);
-            if (IsPlausibleFloat(f, kJumpRange)) {
-                uintptr_t addr = p.absolute + delta;
-                if (hasStructSupport(addr, positionCands) + hasStructSupport(addr, healthCands) < 3) continue;
-                Candidate c;
-                c.absolute = addr;
-                c.confidence = 40;
-                c.samples = 1;
-                c.hits = 1;
-                c.category = Category::JumpHeight;
-                c.lastValue = (double)f;
-                c.isFloat = true;
-                c.note = "float near position (struct-supported)";
-                jumpHeight.push_back(c);
-            }
-        }
+    // Keep the full sorted list until LockToPlayerStruct has narrowed it to
+    // the player struct: truncating to 12 before anchoring drops a real field
+    // whenever heap noise happens to tie or beat it on raw score.
+    for (auto& [cat, vec] : fresh) {
+        std::sort(vec.begin(), vec.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.confidence != b.confidence) return a.confidence > b.confidence;
+            // Equal confidence: the field inside the busier struct is the
+            // likelier one; address order is only the final, arbitrary tiebreak.
+            if (a.structNeighbors != b.structNeighbors) return a.structNeighbors > b.structNeighbors;
+            if (a.samples != b.samples) return a.samples > b.samples;
+            return a.absolute < b.absolute;
+        });
     }
+    LockToPlayerStruct(fresh);
+    for (auto& [cat, vec] : fresh) {
+        if (vec.size() > kMaxCandidatesPerCategory) vec.resize(kMaxCandidatesPerCategory);
+    }
+    out.buckets.clear();
+    for (auto& [cat, vec] : fresh) out.buckets[cat].candidates = std::move(vec);
 
-    for (auto& v : viewMatrixCands) {
-        if (v.confidence < 60) continue;
-        uint8_t buf[256];
-        size_t got = 0;
-        uintptr_t start = (v.absolute >= 128) ? v.absolute - 128 : 0;
-        if (start == 0) continue;
-        if (!mem::ReadProcess(start, buf, 256, &got) || got != 256) continue;
-
-        for (int delta = -64; delta <= 64; delta++) {
-            if (delta == 0) continue;
-            int idx = 128 + delta;
-            if (idx < 0 || idx >= 256) continue;
-            uint8_t b = buf[idx];
-            if (b == 0 || b == 1) {
-                uintptr_t addr = v.absolute + delta;
-                if (hasStructSupport(addr, viewMatrixCands) < 3) continue;
-                Candidate c;
-                c.absolute = addr;
-                c.confidence = (delta >= -32 && delta <= 32) ? 35 : 30;
-                c.samples = 1;
-                c.hits = 1;
-                c.category = (delta >= -32 && delta <= 32) ? Category::NoFog : Category::NoGrass;
-                c.lastValue = (double)b;
-                c.isFloat = false;
-                c.note = (delta >= -32 && delta <= 32)
-                         ? "bool near viewmatrix (struct-supported)"
-                         : "bool farther from viewmatrix (struct-supported)";
-                if (c.category == Category::NoFog) noFog.push_back(c);
-                else noGrass.push_back(c);
+    // Diagnostic counters, only when OFFSCAN_DEBUG is set in the environment.
+    if (GetEnvironmentVariableA("OFFSCAN_DEBUG", nullptr, 0)) {
+        size_t total = cells_.Size(), withSamples = 0, classified = 0;
+        int maxSamples = 0;
+        cells_.ForEachCommitted([&](uintptr_t, scan::Cell& c) {
+            if (c.Count() >= kCellMinSamples) ++withSamples;
+            maxSamples = std::max(maxSamples, (int)c.Count());
+        });
+        for (auto& [cat, v] : out.buckets) classified += v.candidates.size();
+        char b[1024];
+        snprintf(b, sizeof b, "cycle %d cells=%zu withSamples=%zu classified=%zu maxSamples=%d\n",
+                 out.cycleCount, total, withSamples, classified, maxSamples);
+        OutputDebugStringA(b);
+        // Trace the struct the fake game reports through the probe file.
+        char pb[MAX_PATH]{};
+        if (GetEnvironmentVariableA("FAKE_GAME_PROBE_FILE", pb, sizeof pb) ||
+            GetEnvironmentVariableA("OFFSCAN_PROBE", pb, sizeof pb)) {
+            uintptr_t probe = 0;
+            if (FILE* pf; fopen_s(&pf, pb, "r") == 0 && pf) {
+                unsigned long long v = 0; fscanf_s(pf, "%llu", &v); fclose(pf); probe = (uintptr_t)v;
+            } else {
+                probe = (uintptr_t)_strtoui64(pb, nullptr, 10);
             }
+            scan::Cell* probeCell = cells_.Find(probe);
+            int len = (int)strlen(b);
+            if (!probeCell) {
+                len += snprintf(b + len, sizeof b - len, "  PROBE %llx: NOT TRACKED (heap=%d)\n",
+                                (unsigned long long)probe, (int)vehScanner_.IsHeapPage(probe));
+            } else {
+                const scan::Cell& c = *probeCell;
+                len += snprintf(b + len, sizeof b - len, "  PROBE %llx: n=%d int=%d flt=%d dec=%d inc=%d chg=%d const=%d min=%.2f max=%.2f\n",
+                    (unsigned long long)probe, (int)c.Count(), (int)c.StoredAsInt(), (int)c.StoredAsFloat(),
+                    c.Decreases(), c.Increases(), c.Changes(), (int)c.Constant(), c.Min(), c.Max());
+                scan::Hit h; scan::Neighbors nb;
+                nb.minus1 = cells_.Find(probe - 4);
+                nb.plus1  = cells_.Find(probe + 4);
+                bool ok = scan::Classify(probe, c, nb, h);
+                len += snprintf(b + len, sizeof b - len, "    classify -> ok=%d cat=%d conf=%d | +4 n=%d const=%d max=%.2f\n",
+                    (int)ok, (int)h.cat, h.conf, nb.plus1 ? (int)nb.plus1->Count() : -1,
+                    nb.plus1 ? (int)nb.plus1->Constant() : -1, nb.plus1 ? nb.plus1->Max() : -1.0);
+                // Same trace for stamina (+8) and ammo (+0x10).
+                for (uintptr_t d : { (uintptr_t)0x8, (uintptr_t)0x10, (uintptr_t)0x20, (uintptr_t)0x24, (uintptr_t)0x28, (uintptr_t)0x2C, (uintptr_t)0x30 }) {
+                    scan::Cell* sc0 = cells_.Find(probe + d);
+                    if (!sc0) { len += snprintf(b + len, sizeof b - len, "    +%llx: NOT TRACKED\n", (unsigned long long)d); continue; }
+                    const scan::Cell& sc = *sc0;
+                    scan::Neighbors sn; sn.plus1 = cells_.Find(probe + d + 4); sn.minus1 = cells_.Find(probe + d - 4);
+                    scan::Hit sh; bool sok = scan::Classify(probe + d, sc, sn, sh);
+                    len += snprintf(b + len, sizeof b - len, "    +%llx: n=%d int=%d flt=%d dec=%d inc=%d chg=%d min=%.2f max=%.2f step=%.2f -> ok=%d cat=%d conf=%d\n",
+                        (unsigned long long)d, (int)sc.Count(), (int)sc.StoredAsInt(), (int)sc.StoredAsFloat(),
+                        sc.Decreases(), sc.Increases(), sc.Changes(), sc.Min(), sc.Max(), sc.MaxStep(), (int)sok, (int)sh.cat, sh.conf);
+                }
+            }
+        }
+        if (FILE* f; fopen_s(&f, "C:\\Users\\Elyas\\AppData\\Local\\Temp\\offscanner_debug.log", "a") == 0 && f) {
+            fputs(b, f); fclose(f);
         }
     }
 }
 
-void Scanner::ScanEnemyESP(const std::vector<Candidate>& positionCands,
-                           std::vector<Candidate>& out,
-                           uintptr_t moduleBase) {
-    (void)moduleBase;
-    std::vector<Candidate> sorted = positionCands;
-    std::sort(sorted.begin(), sorted.end(),
-              [](const Candidate& a, const Candidate& b) {
-                  return a.absolute < b.absolute;
-              });
-
-    for (size_t i = 0; i < sorted.size(); ++i) {
-        for (size_t j = i + 1; j < sorted.size(); ++j) {
-            uintptr_t dist = sorted[j].absolute - sorted[i].absolute;
-            if (dist < kEntityPairMinDist) continue;
-            if (dist > kEntityPairMaxDist) break;
-
-            std::string stride;
-            {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "%llX", (unsigned long long)dist);
-                stride = buf;
-            }
-
-            auto chains = pointerScanner_.FindChainsTo(sorted[i].absolute, 2);
-            int chainBonus = 0;
-            std::string chainNote;
-            if (!chains.empty()) {
-                chainBonus = 15;
-                chainNote = "; chain-" + std::to_string(chains.front().offsets.size()) + "-hop";
-            }
-
-            Candidate c;
-            c.absolute = sorted[i].absolute;
-            c.confidence = 45 + chainBonus;
-            c.samples = 1;
-            c.hits = 1;
-            c.category = Category::EnemyESP;
-            c.lastValue = (double)sorted[i].lastValue;
-            c.isFloat = true;
-            c.note = "entity array candidate (stride=0x" + stride + ")" + chainNote;
-            out.push_back(c);
-            if (out.size() >= kMaxCandidatesPerCategory) return;
-        }
-    }
-}
-
-void Scanner::PointerChainCheck(Candidate& c, uintptr_t moduleBase, size_t moduleSize) {
-	(void)moduleSize;
-    size_t dataSize = 0;
-    uintptr_t dataSec = mem::GetSectionByName(moduleBase, ".data", &dataSize);
-    if (!dataSec || dataSize < 8) return;
-
-    auto chains = pointerScanner_.FindChainsTo(c.absolute, 4);
-    if (!chains.empty()) {
-        int best = chains.front().confidence;
-        c.confidence = std::min(100, c.confidence + (best / 5));
-        c.note += "; chain-" + std::to_string(chains.front().offsets.size()) + "-hop";
-        return;
-    }
-
-    size_t limit = std::min<size_t>(dataSize, 0x200000);
-    size_t got = 0;
-    for (uintptr_t p = dataSec; p + 8 <= dataSec + limit; p += 8) {
-        uintptr_t val = 0;
-        if (!mem::ReadProcess(p, &val, 8, &got) || got != 8) continue;
-        if (val <= c.absolute && c.absolute - val < 0x1000) {
-            c.confidence = std::min(100, c.confidence + 20);
-            c.note += "; static-anchored";
-            return;
-        }
-    }
-}
-
-void Scanner::TrapCheck(Candidate& c) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQueryEx(mem::OpenTargetProcess(), (LPCVOID)c.absolute,
-                        &mbi, sizeof(mbi))) return;
-    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) {
-        c.isTrap = true;
-        c.confidence = std::max(0, c.confidence - 40);
-        c.note += "; TRAP-PAGE";
-    }
-}
+// APPEND_POINT

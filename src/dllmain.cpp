@@ -22,6 +22,8 @@ static DWORD WINAPI MainThread(LPVOID) {
                         L"Please Goto %LOCALAPPDATA%\\<proc>_offsets.txt Folder It's Writed.",
                         L"Offsets Scanner", MB_OK | MB_ICONINFORMATION);
             g_scanner->Stop();
+            delete g_scanner;
+            g_scanner = nullptr;
             return 0;
         }
     }
@@ -50,11 +52,9 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
         g_thread = CreateThread(nullptr, 0, MainThread, nullptr, 0, nullptr);
         break;
     case DLL_PROCESS_DETACH:
-        if (g_scanner) {
-            g_scanner->Stop();
-            delete g_scanner;
-            g_scanner = nullptr;
-        }
+        // The worker thread may still be running; do not join or free scanner
+        // state under the loader lock — signal stop and let MainThread clean up.
+        if (g_scanner) g_scanner->Stop();
         if (g_thread) { CloseHandle(g_thread); g_thread = nullptr; }
         break;
     }

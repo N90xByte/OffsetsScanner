@@ -11,7 +11,7 @@
 
 <img src="https://img.shields.io/badge/PLATFORM-WINDOWS-00FF9C?style=for-the-badge&logo=windows&logoColor=black"/>
 <img src="https://img.shields.io/badge/ARCHITECTURE-x64-00FF9C?style=for-the-badge"/>
-<img src="https://img.shields.io/badge/LANGUAGE-C%2B%2B-00FF9C?style=for-the-badge&logo=cplusplus&logoColor=black"/>
+<img src="https://img.shields.io/badge/LANGUAGE-C%2B%2B20-00FF9C?style=for-the-badge&logo=cplusplus&logoColor=black"/>
 <img src="https://img.shields.io/badge/TYPE-MEMORY%20ANALYSIS-00FF9C?style=for-the-badge"/>
 
 <br/><br/>
@@ -52,17 +52,21 @@ OffScanner می‌تواند به‌عنوان نقطهٔ شروعی برای م
 | 📦 Multiple Outputs | پشتیبانی از خروجی DLL و ASI |
 | 📝 Text Reports | ذخیرهٔ نتایج در فایل متنی |
 | 🔗 CE Assistance | امکان استفاده از نتایج کمکی Cheat Engine |
-| ⚡ Incremental Scanning | پشتیبانی از تنظیمات اسکن افزایشی |
+| ⚡ Incremental Scanning | اسکن افزایشی روی مناطق داغ حافظه |
 | 🎯 Multiple Categories | بررسی دسته‌های مختلف مقادیر حافظه |
+| 🧬 Pointer Chain Scoring | یافتن زنجیرهٔ Pointer تا ۵ Hop و امتیازدهی به کاندیداها |
+| 🛡️ VEH Trap Detection | شناسایی صفحات تله (Guard Page) و کاهش امتیاز کاندیداهای تله |
+| 🎚️ Calibration | محدودسازی بازهٔ مقادیر بر اساس مشاهده‌های واقعی اجرا |
+| 🔥 Hot Value Tracking | پایش سریع کاندیداهای برتر در یک Thread جداگانه |
 
 ## `03 // پیش‌نیازها`
 
-### محیط موردنیاز
+### محیط Build
 
-- Windows 10 یا Windows 11
-- سیستم‌عامل 64 بیتی
+- Windows 10 یا Windows 11 — سیستم‌عامل 64 بیتی
+- **Visual Studio 2019/2022/2026 Build Tools** با workload «Desktop development with C++» (کامپایلر MSVC v14x)
+- **CMake 3.20 یا بالاتر**
 - پردازش هدف با معماری x64
-- محیط C++ و وابستگی‌های موردنیاز پروژه
 
 ### ابزارهای تحلیل اختیاری
 
@@ -74,26 +78,148 @@ OffScanner می‌تواند به‌عنوان نقطهٔ شروعی برای م
 > [!IMPORTANT]
 > از OffScanner فقط در نرم‌افزارها و محیط‌هایی استفاده کنید که مجوز بررسی آن‌ها را دارید. این پروژه برای دور زدن آنتی‌چیت یا مداخله در سرویس‌های آنلاین طراحی نشده است.
 
-## `04 // فایل‌های خروجی`
+## `04 // ساخت پروژه از سورس`
 
-پس از Build موفق، فایل‌های مستندشده در مسیر زیر قرار می‌گیرند:
+### روش اول: CMake
 
-```text
-build/
-└── Release/
-    ├── OffScanner.dll
-    └── OffScanner.asi
+```bat
+git clone https://github.com/N90xByte/OffScanner.git
+cd OffScanner
+cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
 ```
 
-| فایل | توضیحات |
+> [!NOTE]
+> با VS 2026 از `-G "Visual Studio 18 2026"` استفاده کنید. نام ژنراتور باید با نسخهٔ VS نصب‌شده هم‌خوان باشد.
+
+### روش دوم: Visual Studio IDE
+
+1. پوشهٔ پروژه را با **Open Folder → CMake** باز کنید.
+2. Configuration را روی `Release` و Platform را روی `x64` بگذارید.
+3. از منوی `Build → Build All` استفاده کنید.
+
+### خروجی‌های Build
+
+پس از Build موفق، فایل‌ها در مسیر زیر قرار می‌گیرند:
+
+```text
+build/Release/
+├── OffScanner.dll      (~208 KB، x64)
+├── OffScanner.asi      (کپی خودکار DLL با پسوند ASI)
+├── OffScanner.lib
+└── OffScanner.exp
+```
+
+بیلد با `/W4 /WX` (Warnings-as-Errors)، `/GS` و `/guard:cf` پیکربندی شده است؛ یعنی هر Warning یک خطا محسوب می‌شود.
+
+### Export های DLL
+
+| Export | عملکرد |
 |:---|:---|
-| `OffScanner.dll` | ماژول اصلی ویندوز |
-| `OffScanner.asi` | نسخهٔ ماژول با پسوند ASI |
-| `*_offsets.txt` | گزارش تولیدشده از نتایج اسکن |
+| `Initialize` | مقداردهی اولیه (TRUE برمی‌گرداند) |
+| `Shutdown` | توقف و آزادسازی کامل Scanner |
+| `GetStatus` | برگرداندن شمارهٔ چرخهٔ جاری اسکن (۰ = غیرفعال) |
 
-هر دو فرمت DLL و ASI برای ارائهٔ عملکرد اصلی پروژه در نظر گرفته شده‌اند.
+## `05 // معماری کد`
 
-## `05 // راهنمای استفاده`
+```text
+src/
+├── dllmain.cpp        نقطهٔ ورود ماژول، Thread اصلی، پیام All Founded
+├── scanner.cpp/.h     موتور اصلی اسکن: یک پاس نمونه‌برداری در هر چرخه + تاریخچهٔ چند-چرخه‌ای
+├── scan_core.h        Cell: تاریخچهٔ نمونه‌های یک word چهار‌بایتی (حلقهٔ ۱۲تایی)، تفکیک int/float از bit-pattern
+├── scan_classify.h    طبقه‌بند قاعده‌محور برای هر سلول + پاس ساختاری (runهای vec3، pitch بعد از بردار)
+├── patterns.h         ثابت‌های پیکربندی، بازه‌های مقادیر، enum دسته‌ها
+├── memory.cpp/.h      لایهٔ دسترسی حافظه (RPM، regionها، exports، sections)
+├── veh_trap.cpp/.h    تله‌گذاری Guard Page + VEH برای شناسایی صفحات درگیر موتور بازی
+├── calibration.cpp/.h بازهٔ واقعی مقادیر مشاهده‌شده به‌ازای هر دسته
+├── hot_tracker.cpp/.h پایش سریع کاندیداهای برتر (Thread مستقل، ۱۰۰ms)
+├── ce_engine.cpp/.h   همکاری با Cheat Engine از طریق فایل‌های Temp
+└── output.cpp/.h      تولید گزارش متنی با Write اتمی (MoveFileExW)
+```
+
+### چرخهٔ اسکن (Scan Cycle)
+
+هر چرخه شامل مراحل زیر است:
+
+1. **Refresh heap map** — `VehTrap::RefreshHeapRanges()` هیپ‌های پروسه را پیمایش می‌کند؛ آن صفحه‌ها هرگز نمونه‌برداری و هرگز guard نمی‌شوند
+2. **Sample** — یک خواندن از تمام Regionهای private متعهدشده؛ stack (region بعد از صفحهٔ `PAGE_GUARD`) و chunkهای heap رد می‌شوند؛ هر word چهار‌بایتی در بازهٔ یک دسته یک `Cell` می‌شود و یک نمونه می‌گیرد
+3. **Classify پاس ۱** — هر سلول با تاریخچهٔ کافی بر اساس ۱۲ نمونهٔ خودش (ثابت ماندن بین ضربه‌ها، تغییر در هر نمونه، intی که فقط زیاد می‌شود…) و twinهای ±۴ بایت خود قضاوت می‌شود
+4. **Classify پاس ۲ (ساختاری)** — hitها بر اساس آدرس مرتب می‌شوند؛ run سه‌تایی از floatهای متغیر مجاور یک vec3 است، float متغیر در بازهٔ ±۹۰ بلافاصله بعد از آن pitch است، هر float متغیر دیگر تنزل می‌یابد؛ سپس هر hit به‌ازای هر فیلد هستهٔ دیگر در ±0x40 می‌گیرد +5 (حداکثر ۴) و وقتی حداکثر یک همسایه دارد −15
+5. **Rank** — به‌ازای هر دسته بر اساس اطمینان، سپس تعداد همسایه‌های ساختاری، سپس تعداد نمونه، سپس آدرس
+6. **Stop check** — وقتی هر سلول تاریخچهٔ کامل دارد (`kMinScanCycles`)، اسکن وقتی پایان می‌یابد که برندگان health/ammo/position ≥۸۰٪ باشند و برای `kStableCyclesToStop` چرخه آدرس یکسان بمانند (`all_founded: true`)
+
+### سیستم امتیاز اطمینان
+
+- هر قاعده امتیاز پایه می‌دهد: health با twin ثابت ۹۵، بدون twin ۷۰؛ stamina ۹۰/۷۰؛ ammo ۹۵/۷۵؛ gold ۹۰/۷۵؛ vec3 ۸۵؛ yaw ۸۵؛ pitch ۸۵ (۷۰ وقتی بردار جای دیگری است)؛ تنظیم سرعت ثابت ۴۵
+- پاس ساختاری: +۵ به‌ازای هر فیلد هستهٔ دیگر در ±0x40 (حداکثر ۴)، −۱۵ برای hit با حداکثر یک همسایه؛ جمع سقف ۹۹ دارد
+- float ثابت در **تمام** بازه‌های سرعتی که جا می‌شود ثبت می‌شود (1.0 هم run speed است، هم game speed، هم jump height)؛ مقدار به‌تنهایی نمی‌تواند یکی را انتخاب کند
+- VEH-trapped pages −30%، guard pages −40%
+- تأیید CE تا +۲۵٪ (`kCEConfidenceBonus`)
+- فقط کاندیداها ≥ `kMinConfidenceWrite` (۶۰) نوشته می‌شوند
+
+## `06 // پیکربندی`
+
+تمام پارامترها در `src/patterns.h` تعریف شده‌اند و پیش از Build قابل تغییرند:
+
+| ثابت | مقدار پیش‌فرض | توضیحات |
+|:---|:---:|:---|
+| `kIncrementalScan` | `true` | پس از چرخهٔ اول، فقط مناطق داغ + ۲۵٪ تصادفی اسکن می‌شوند |
+| `kScanIntervalMs` | `5000` | فاصلهٔ بین چرخه‌های اسکن |
+| `kMaxCandidatesPerCategory` | `96` | حداکثر کاندیدای نگهداری‌شده در هر دسته |
+| `kMinScanCycles` | `6` | حداقل چرخه قبل از امکان توقف |
+| `kMaxScanCycles` | `60` | توقف اجباری پس از این چرخه‌ها |
+| `kStableCyclesToStop` | `3` | تعداد چرخهٔ پایدار برای توقف (`allFounded`) |
+| `kScanThreads` | `4` | تعداد Thread موازی اسکن |
+| `kReadChunk` | `0x10000` | سایز هر chunk خواندن حافظه |
+| `kMaxRegionScanBytes` | `0x80000` | حداکثر بایت اسکن‌شده از هر Region |
+| `kMaxHotRegions` | `32` | حداکثر مناطق داغ نگهداری‌شده |
+| `kMaxPointerHops` | `5` | عمق زنجیرهٔ Pointer |
+| `kPointerMaxOffset` | `0x2000` | حداکثر فاصلهٔ Pointer تا هدف |
+| `kMaxBFSNodes` | `100000` | سقف گره‌های BFS جست‌وجوی زنجیره |
+| `kMinConfidenceWrite` | `60` | حداقل امتیاز برای درج در گزارش |
+| `kSingleWinnerConf` | `95` | امتیاز تک‌کاندیدا در خط |
+| `kCalibrationCycles` | `3` | چرخهٔ شروع کالیبراسیون |
+| `kHotTrackerMs` | `100` | فاصلهٔ پایش سریع کاندیداهای برتر |
+| `kHotTrackerMinConf` | `70` | حداقل امتیاز برای ورود به Hot Tracker |
+| `kPointerChainMinConf` | `60` | حداقل امتیاز برای بررسی زنجیره |
+| `kCEPollMs` | `2000` | فاصلهٔ بررسی فایل نتیجهٔ CE |
+| `kCEConfidenceBonus` | `25` | پاداش تأیید CE |
+| `kTrapIPThreshold` | `5` | حداقل IPهای متمایز روی یک صفحه برای برچسب تله |
+| `kTrapWatchMs` | `400` | مدت پایش صفحهٔ تله |
+| `kEntityPairMinDist` | `0x100` | حداقل فاصلهٔ جفت Entity (Enemy ESP) |
+| `kEntityPairMaxDist` | `0x10000` | حداکثر فاصلهٔ جفت Entity |
+
+### بازه‌های مقادیر (Heuristic)
+
+| بازه | محدوده |
+|:---|:---|
+| `kHealthRange` | 1.0 تا 2000.0 (float) |
+| `kStaminaRange` | 1.0 تا 500.0 |
+| `kRunSpeedRange` | 1.0 تا 20.0 |
+| `kAnglePitch` | −90 تا +90 |
+| `kAngleYaw` | −360 تا +360 |
+| `kJumpRange` | 1.0 تا 100.0 |
+| `kStealthRange` | 0.0 تا 1.0 |
+| `kRecoilRange` | 0.0 تا 5.0 |
+| `kAmmoRange` | 0 تا 9999 (int) |
+| `kGoldRange` | 0 تا 1,000,000,000 (int) |
+
+> قبل از تغییر ثابت‌ها، از `patterns.h` نسخهٔ پشتیبان تهیه کنید. بازه‌های خیلی باز، نرخ False Positive را بالا می‌برند.
+
+## `07 // فایل‌های خروجی`
+
+### گزارش اصلی
+
+مسیر: `%LOCALAPPDATA%\<نام پردازش بدون پسوند>_offsets.txt`
+
+### فایل‌های کمکی Cheat Engine
+
+```text
+%LOCALAPPDATA%\Temp\offscanner_ce_help.lua     (اسکریپت تولیدشده)
+%LOCALAPPDATA%\Temp\offscanner_ce_result.txt   (نتیجهٔ تحلیل CE)
+```
+
+## `08 // راهنمای استفاده`
 
 ### روش اول: اجرای نسخه ASI
 
@@ -103,90 +229,64 @@ build/
 2. از سازگاری نسخهٔ Loader و معماری x64 اطمینان حاصل کنید.
 3. برنامهٔ هدف را اجرا کنید.
 4. اجازه دهید برنامه در شرایط عادی اجرا شود تا داده‌های کافی برای مشاهدهٔ تغییرات جمع‌آوری شوند.
-5. طبق مستندات پروژه، بازهٔ معمول مشاهدهٔ داده بین **۳۰ ثانیه تا ۱۰ دقیقه** است.
-6. پس از تکمیل فرایند، پیام `All Founded` ممکن است نمایش داده شود.
+5. بازهٔ معمول مشاهدهٔ داده بین **۳۰ ثانیه تا ۱۰ دقیقه** است.
+6. پس از تکمیل فرایند، پیام `All Founded` نمایش داده می‌شود.
 7. فایل گزارش را در مسیر خروجی بررسی کنید.
-
-مسیر خروجی:
-
-```text
-%LOCALAPPDATA%\<نام فایل اجرایی بدون پسوند>_offsets.txt
-```
-
-برای مثال:
-
-```text
-%LOCALAPPDATA%\game_offsets.txt
-```
 
 ### روش دوم: بارگذاری DLL در محیط تست مجاز
 
 نسخهٔ DLL برای محیط‌های تحلیل و تستی که بارگذاری ماژول در آن‌ها مجاز است در نظر گرفته شده است.
 
 - از تطابق معماری ماژول و پردازش هدف اطمینان حاصل کنید.
-- وابستگی‌های موردنیاز پروژه باید در دسترس باشند.
 - وضعیت بارگذاری ماژول و تولید گزارش را از طریق ابزارهای مانیتورینگ بررسی کنید.
+- برای توقف، `Shutdown` را از یک Loader خارجی فراخوانی کنید.
 - پس از تکمیل تحلیل، فایل گزارش را از مسیر `%LOCALAPPDATA%` باز کنید.
 
 ### روش سوم: تحلیل کمکی با Cheat Engine
 
-OffScanner امکان استفاده از خروجی کمکی Cheat Engine را نیز در نظر گرفته است.
+OffScanner امکان استفاده از خروجی کمکی Cheat Engine را نیز در نظر گرفته است:
 
-مسیر فایل کمکی:
-
-```text
-%LOCALAPPDATA%\Temp\offscanner_ce_help.lua
-```
-
-مسیر فایل نتیجه:
-
-```text
-%LOCALAPPDATA%\Temp\offscanner_ce_result.txt
-```
-
-طبق مستندات پروژه:
-
-- فایل کمکی توسط ماژول ایجاد می‌شود.
-- نتایج تحلیل CE در فایل جداگانه ثبت می‌شوند.
-- OffScanner فایل نتیجه را در بازه‌های **۲ ثانیه‌ای** بررسی می‌کند.
-- کاندیداهای دریافتی می‌توانند با نتایج داخلی ابزار ادغام شوند.
+- فایل کمکی توسط ماژول در چرخهٔ دوم ایجاد می‌شود (فقط در صورت اجرای CE).
+- اسکریپت `offscanner_ce_help.lua` را در CE از مسیر `Table → Run Script` اجرا کنید.
+- نتایج تحلیل CE در `offscanner_ce_result.txt` ثبت می‌شوند.
+- OffScanner فایل نتیجه را هر **۲ ثانیه** بررسی می‌کند و کاندیداهای دریافتی را ادغام می‌کند.
 - در صورت در دسترس نبودن Cheat Engine، اسکن داخلی ابزار به‌صورت مستقل ادامه پیدا می‌کند.
 
 > استفاده از ابزارهای جانبی باید محدود به پردازش‌ها و محیط‌های مجاز باشد.
 
-## `06 // دسته‌بندی‌های اسکن`
+## `09 // دسته‌بندی‌های اسکن`
 
 OffScanner کاندیداها را بر اساس رفتار مشاهده‌شده در حافظه دسته‌بندی می‌کند.
 
-| Category | توضیحات |
-|:---|:---|
-| `health` | مقادیر شناور مرتبط با سلامتی |
-| `stamina` | مقادیر مرتبط با استقامت |
-| `ammo` | جفت مقادیر مرتبط با مهمات |
-| `gold` | مقادیر صحیح مرتبط با منابع و پول |
-| `decrease_int` | مقادیر صحیحی که کاهش پیدا می‌کنند |
-| `increase_float` | مقادیر شناوری که افزایش پیدا می‌کنند |
-| `position_vec3` | کاندیداهای مختصات سه‌بعدی |
-| `view_matrix` | کاندیداهای ماتریس دوربین |
-| `angle_pitch` | زاویهٔ عمودی دوربین |
-| `angle_yaw` | زاویهٔ افقی دوربین |
-| `no_reload` | کاندیداهای مرتبط با وضعیت Reload |
-| `no_recoil` | کاندیداهای مرتبط با رفتار Recoil |
-| `run_speed` | مقادیر سرعت حرکت |
-| `game_speed` | مقادیر سرعت اجرای بازی |
-| `god_mode` | کاندیداهای Boolean نزدیک داده‌های Health |
-| `fly_mode` | کاندیداهای Boolean نزدیک داده‌های Position |
-| `jump_height` | مقادیر شناور مرتبط با پرش |
-| `invisible` | کاندیداهای مرتبط با وضعیت Visibility |
-| `stealth` | مقادیر احتمالی مرتبط با Stealth |
-| `no_fog` | کاندیداهای مرتبط با Fog |
-| `no_grass` | کاندیداهای مرتبط با Grass |
-| `enemy_esp` | کاندیداهای مرتبط با موقعیت Entityها |
+| Category | توضیحات | روش تشخیص |
+|:---|:---|:---|
+| `health` | مقادیر شناور مرتبط با سلامتی | کاهش float در بازهٔ 1–2000 |
+| `stamina` | مقادیر مرتبط با استقامت | کاهش float سریع |
+| `ammo` | جفت مقادیر مرتبط با مهمات | الگوی int جفتی `cur<=max` |
+| `gold` | مقادیر صحیح مرتبط با منابع | افزایش int |
+| `decrease_int` | مقادیر صحیح کاهشی | مشاهدهٔ کاهش |
+| `increase_float` | مقادیر شناور افزایشی | مشاهدهٔ افزایش |
+| `position_vec3` | کاندیداهای مختصات سه‌بعدی | تغییر ۲ یا ۳ محور vec3 |
+| `view_matrix` | کاندیدای ماتریس دوربین | الگوی Orthonormal 4x4 + Det≈1 |
+| `angle_pitch` | زاویهٔ عمودی دوربین | تغییر float در بازهٔ ±90 |
+| `angle_yaw` | زاویهٔ افقی دوربین | تغییر float در بازهٔ ±360 |
+| `no_reload` | کاندیداهای Reload | مقدار ≥1 با همسایهٔ صفر |
+| `no_recoil` | کاندیداهای Recoil | نوسان float کوچک |
+| `run_speed` | مقادیر سرعت حرکت | تغییر float در بازهٔ 1–20 |
+| `game_speed` | مقادیر سرعت بازی | float نزدیک 1.0 |
+| `god_mode` | Boolean نزدیک Health | bool در ±16 بایت از Health |
+| `fly_mode` | Boolean نزدیک Position | bool در ±64 بایت از Position |
+| `jump_height` | مقادیر مرتبط با پرش | float نزدیک Position |
+| `invisible` | کاندیداهای Visibility | bool دورتر از Health |
+| `stealth` | مقادیر Stealth | تغییر float در بازهٔ 0–1 |
+| `no_fog` | کاندیداهای Fog | bool نزدیک ViewMatrix |
+| `no_grass` | کاندیداهای Grass | bool دورتر از ViewMatrix |
+| `enemy_esp` | موقعیت Entityها | جفت Position با Stride منطقی |
 
 > [!NOTE]
 > نام دسته‌ها نشان‌دهندهٔ رفتار احتمالی کاندیداست، نه شناسایی قطعی متغیر واقعی بازی. دقت تشخیص به نوع برنامه و داده‌های مشاهده‌شده بستگی دارد.
 
-## `07 // ساختار خروجی`
+## `10 // ساختار خروجی`
 
 نمونهٔ ساختار گزارش:
 
@@ -199,22 +299,23 @@ OffScanner کاندیداها را بر اساس رفتار مشاهده‌شد�
 # all_founded: true
 # ce_available: false
 
-health offset = 0x1A2B3C4 /96% (val=87.50)
-ammo offset = 0x2B4C5D8 /95% (val=24)
+health offset = 0x1A2B3C4 /96% (val=87.50)  # decreased
+ammo offset = 0x2B4C5D8 /95% (val=24)  # int pair (cur<=max)
 gold offset = 0x3C5D6E8 /71% (val=1250)
-position_vec3 offset = 0x6F8A9B0 /85%
+position_vec3 offset = 0x6F8A9B0 /85% (val=-104.23)
 view_matrix offset = 0x7A9BAC0 /80%
-angle_pitch offset = 0x8BACBD0 /62%
-angle_yaw offset = 0x9CBDCE0 /60%
+angle_pitch offset = 0x8BACBD0 /62% (val=-32.40)
+angle_yaw offset = 0x9CBDCE0 /60% (val=152.75)
 ```
 
 ### تفسیر فیلدها
 
 | فیلد | معنی |
 |:---|:---|
-| `offset` | آفست کاندیدا نسبت به Base ماژول اصلی |
+| `offset` | آفست کاندیدا نسبت به Base ماژول اصلی — کاندیداهای Heap با پسوند `# heap-abs` به‌صورت آدرس مطلق گزارش می‌شوند |
 | `confidence` | امتیاز اطمینان تخمینی |
 | `val` | آخرین مقدار مشاهده‌شده |
+| `# note` | دلیل انتخاب (کاهش، افزایش، الگو، زنجیره، تله، رفتار تاریخچه‌ای و…) |
 | `cycles` | تعداد چرخه‌های اسکن |
 | `elapsed` | مدت زمان ثبت‌شده برای اسکن |
 | `all_founded` | نشانگر تکمیل اسکن |
@@ -222,17 +323,16 @@ angle_yaw offset = 0x9CBDCE0 /60%
 
 ### نحوهٔ ثبت کاندیداها
 
-طبق مستندات نسخهٔ اولیه:
-
-- کاندیداهای با اطمینان کمتر از ۶۰٪ در فایل خروجی ثبت نمی‌شوند.
-- اگر یک کاندیدا به‌تنهایی امتیاز ۹۵٪ یا بالاتر داشته باشد، همان کاندیدا ثبت می‌شود.
-- در غیر این صورت، حداکثر سه کاندیدا می‌توانند در یک خط گزارش شوند.
+- کاندیداهای با اطمینان کمتر از **۶۰٪** در فایل خروجی ثبت نمی‌شوند.
+- اگر یک کاندیدا به‌تنهایی امتیاز **۹۵٪** یا بالاتر داشته باشد، همان کاندیدا ثبت می‌شود (و Runner-up بالای ۸۰٪ به‌صورت Comment درج می‌گردد).
+- در غیر این صورت، حداکثر سه کاندیدا در یک خط گزارش می‌شوند.
+- نوشتن فایل **اتمی** است (tmp + `MoveFileExW`) و گزارش ناقص روی دیسک نمی‌ماند.
 
 > مقادیر مثال صرفاً برای نمایش ساختار گزارش هستند و Offset تأییدشدهٔ یک بازی مشخص محسوب نمی‌شوند.
 
-## `08 // تخمین اطمینان تشخیص`
+## `11 // تخمین اطمینان تشخیص`
 
-بازه‌های زیر مطابق مستندات اولیهٔ پروژه هستند و معیار Benchmark مستقل محسوب نمی‌شوند.
+بازه‌های زیر مطابق مستندات پروژه هستند و معیار Benchmark مستقل محسوب نمی‌شوند.
 
 | Category | Confidence Estimate |
 |:---|:---:|
@@ -259,28 +359,21 @@ angle_yaw offset = 0x9CBDCE0 /60%
 
 > امتیاز Confidence اثبات نمی‌کند که کاندیدا دقیقاً همان متغیر موردنظر است. اعتبارسنجی مستقل همچنان ضروری است.
 
-## `09 // بررسی و عیب‌یابی`
+## `12 // بررسی و عیب‌یابی`
 
 | مشکل | موارد قابل بررسی |
 |:---|:---|
-| فایل خروجی ساخته نمی‌شود | وضعیت اجرای ماژول و مجوز نوشتن در مسیر خروجی |
-| گزارش خالی است | تکمیل شدن فرایند اسکن |
+| فایل خروجی ساخته نمی‌شود | وضعیت اجرای ماژول و مجوز نوشتن در `%LOCALAPPDATA%` |
+| گزارش خالی است | تکمیل شدن فرایند اسکن (حداقل ۶ چرخه) |
 | Confidence پایین است | کافی بودن داده‌های مشاهده‌شده |
-| عملکرد کند است | تنظیمات اسکن افزایشی |
-| نتایج CE موجود نیست | در دسترس بودن ابزار و فایل کمکی |
-| برنامه کرش می‌کند | سازگاری معماری و وابستگی‌ها |
+| عملکرد کند است | غیرفعال‌سازی `kIncrementalScan` یا افزایش `kScanIntervalMs` |
+| نتایج CE موجود نیست | در دسترس بودن CE و اجرای اسکریپت Lua |
+| برنامه کرش می‌کند | سازگاری معماری x64 و وابستگی‌ها |
+| بیلد خطای CMake می‌دهد | مطابقت `-G` با نسخهٔ Visual Studio نصب‌شده |
 
-### پارامترهای پیکربندی مستندشده
+### پارامترهای پیکربندی
 
-در راهنمای اولیه نام پارامترهای زیر ذکر شده است:
-
-```cpp
-kIncrementalScan
-kScanIntervalMs
-kMaxCandidatesPerCategory
-```
-
-مقادیر پیش‌فرض و محدودهٔ معتبر این گزینه‌ها باید از نسخهٔ فعلی سورس بررسی شوند؛ قبل از تغییر آن‌ها از نسخهٔ اصلی فایل‌های پیکربندی نسخهٔ پشتیبان تهیه کنید.
+تمام ثابت‌ها با مقدار پیش‌فرض و توضیحات در [بخش `06 // پیکربندی`](#06--پیکربندی) مستند شده‌اند و در `src/patterns.h` قرار دارند. قبل از تغییر آن‌ها از نسخهٔ اصلی فایل نسخهٔ پشتیبان تهیه کنید.
 
 ### فایل خروجی ایجاد نمی‌شود
 
@@ -291,39 +384,42 @@ kMaxCandidatesPerCategory
 
 ### عملکرد کند یا ناپایدار است
 
-- وضعیت Incremental Scan را در پیکربندی بررسی کنید.
-- مقادیر مربوط به فاصلهٔ زمانی اسکن را با توجه به عملکرد سیستم بررسی کنید.
-- تعداد کاندیداهای نگهداری‌شده را در محدودهٔ مستندات پروژه تنظیم کنید.
+- وضعیت Incremental Scan را در پیکربندی بررسی کنید (`kIncrementalScan`).
+- مقادیر `kScanIntervalMs` را با توجه به عملکرد سیستم افزایش دهید.
+- تعداد کاندیداهای نگهداری‌شده (`kMaxCandidatesPerCategory`) را کاهش دهید.
+- تعداد Threadهای اسکن (`kScanThreads`) را متناسب با CPU تنظیم کنید.
 
 ### دقت نتایج پایین است
 
-- داده‌های بیشتری از اجرای عادی برنامه جمع‌آوری کنید.
+- داده‌های بیشتری از اجرای عادی برنامه جمع‌آوری کنید (چرخه‌های بیشتر).
 - مقادیر مشاهده‌شده را با رفتار واقعی برنامه مقایسه کنید.
-- نتایج را با ابزارهای تحلیل مستقل اعتبارسنجی کنید.
+- نتایج را با ابزارهای تحلیل مستقل (CE، x64dbg، ReClass) اعتبارسنجی کنید.
 - به امتیاز Confidence به‌عنوان نتیجهٔ قطعی تکیه نکنید.
 
-## `10 // محدودیت‌ها`
+## `13 // محدودیت‌ها`
 
 - **عدم تشخیص نام واقعی آیتم‌ها:** ابزار دستهٔ رفتاری را گزارش می‌کند و الزاماً نام واقعی متغیر را نمی‌شناسد.
 - **دقت اولیه:** نتیجهٔ چرخهٔ اول تضمین‌شده نیست.
 - **مقادیر Boolean:** دسته‌هایی مانند God، Fly و Invisible ممکن است کاندیداهای اشتباه داشته باشند.
-- **EnemyESP:** تشخیص این دسته دقیق نیست و طبق مستندات بر اساس فاصله انجام می‌شود، نه فهرست واقعی Entityها.
+- **EnemyESP:** تشخیص این دسته دقیق نیست و بر اساس فاصلهٔ جفت Position انجام می‌شود، نه فهرست واقعی Entityها.
 - **نمونه‌برداری دوره‌ای:** ابزار Hook واقعی روی حلقهٔ Update بازی ندارد و داده‌ها را در بازه‌های زمانی مشخص نمونه‌برداری می‌کند.
 - **تغییر نسخه:** به‌روزرسانی برنامه یا بازی ممکن است باعث نامعتبر شدن نتایج قبلی شود.
 - **محیط آنلاین:** برای دور زدن سیستم‌های آنتی‌چیت یا مداخله در سرویس‌های آنلاین طراحی نشده است.
 - **جایگزین ابزارهای تحلیل نیست:** OffScanner جایگزین Cheat Engine، ReClass یا تحلیل دستی نمی‌شود.
+- **تک‌پردازشی:** ماژول فقط پردازشی را که در آن تزریق شده تحلیل می‌کند (Self-Process) و قابلیت اسکن External ندارد.
 
-## `11 // خلاصهٔ سریع`
+## `14 // خلاصهٔ سریع`
 
-1. نسخهٔ مناسب ماژول را برای محیط تست مجاز انتخاب کنید.
-2. سازگاری معماری و وابستگی‌ها را بررسی کنید.
-3. برنامهٔ هدف را در محیط آفلاین اجرا کنید.
-4. اجازه دهید داده‌های کافی برای تحلیل جمع‌آوری شوند.
-5. وضعیت تکمیل اسکن را بررسی کنید.
-6. فایل `%LOCALAPPDATA%\<game>_offsets.txt` را باز کنید.
-7. کاندیداها را به‌صورت مستقل اعتبارسنجی کنید.
+1. پروژه را با CMake + MSVC Build کنید (بخش `04`).
+2. نسخهٔ مناسب ماژول (ASI یا DLL) را برای محیط تست مجاز انتخاب کنید.
+3. سازگاری معماری و وابستگی‌ها را بررسی کنید.
+4. برنامهٔ هدف را در محیط آفلاین اجرا کنید.
+5. اجازه دهید داده‌های کافی جمع‌آوری شوند (حداقل ۶ چرخه ≈ ۳۰ ثانیه).
+6. وضعیت تکمیل اسکن را از پیام `All Founded` یا `GetStatus` بررسی کنید.
+7. فایل `%LOCALAPPDATA%\<game>_offsets.txt` را باز کنید.
+8. کاندیداها را به‌صورت مستقل اعتبارسنجی کنید.
 
-## `12 // مشارکت در پروژه`
+## `15 // مشارکت در پروژه`
 
 مشارکت و بازخوردهای فنی مورد استقبال هستند.
 
@@ -368,17 +464,21 @@ The project can serve as a starting point for:
 | 📦 Multiple Outputs | Supports DLL and ASI module formats |
 | 📝 Text Reports | Exports findings into readable text files |
 | 🔗 CE Assistance | Optional Cheat Engine-assisted candidate analysis |
-| ⚡ Incremental Scanning | Supports incremental scan configuration |
+| ⚡ Incremental Scanning | Hot-region focused incremental scan configuration |
 | 🎯 Multiple Categories | Analyzes several types of memory values |
+| 🧬 Pointer Chain Scoring | Finds pointer chains up to 5 hops and boosts candidates |
+| 🛡️ VEH Trap Detection | Detects guard-page traps and penalizes trapped candidates |
+| 🎚️ Calibration | Constrains value ranges from real observed run data |
+| 🔥 Hot Value Tracking | Fast polling of top candidates in a dedicated thread |
 
 ## `03 // REQUIREMENTS`
 
-### Environment
+### Build Environment
 
 - Windows 10 / 11 (64-bit)
+- **Visual Studio 2019/2022/2026 Build Tools** with the "Desktop development with C++" workload (MSVC v14x compiler)
+- **CMake 3.20 or newer**
 - 64-bit target process
-- C++ build environment
-- Required project dependencies
 
 ### Optional Analysis Tools
 
@@ -390,26 +490,146 @@ The project can serve as a starting point for:
 > [!IMPORTANT]
 > Use OffScanner only with applications and environments you are authorized to inspect. This project is not intended to bypass anti-cheat protections or interfere with online services.
 
-## `04 // OUTPUT FILES`
+## `04 // BUILDING FROM SOURCE`
 
-After a successful build, the documented output files are located in:
+### Option 1: CMake
 
-```text
-build/
-└── Release/
-    ├── OffScanner.dll
-    └── OffScanner.asi
+```bat
+git clone https://github.com/N90xByte/OffScanner.git
+cd OffScanner
+cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
 ```
 
-| File | Description |
+> [!NOTE]
+> For VS 2026 use `-G "Visual Studio 18 2026"`. The generator name must match your installed Visual Studio version.
+
+### Option 2: Visual Studio IDE
+
+1. Open the project folder via **Open Folder → CMake**.
+2. Set Configuration to `Release` and Platform to `x64`.
+3. Use `Build → Build All`.
+
+### Build Outputs
+
+```text
+build/Release/
+├── OffScanner.dll      (~208 KB, x64)
+├── OffScanner.asi      (auto-copied copy of the DLL with the ASI extension)
+├── OffScanner.lib
+└── OffScanner.exp
+```
+
+The build is configured with `/W4 /WX` (warnings-as-errors), `/GS` and `/guard:cf`.
+
+### DLL Exports
+
+| Export | Behavior |
 |:---|:---|
-| `OffScanner.dll` | Main Windows module |
-| `OffScanner.asi` | ASI-compatible module |
-| `*_offsets.txt` | Generated scan report |
+| `Initialize` | Initialization stub (returns TRUE) |
+| `Shutdown` | Stops the scanner and releases all state |
+| `GetStatus` | Returns the current scan cycle number (0 = idle) |
 
-Both DLL and ASI formats are intended to provide the project's core functionality.
+## `05 // ARCHITECTURE`
 
-## `05 // USAGE GUIDE`
+```text
+src/
+├── dllmain.cpp        Module entry point, main thread, "All Founded" prompt
+├── scanner.cpp/.h     Core scan engine: one sampling pass per cycle + multi-cycle history
+├── scan_core.h        Cell: a 4-byte word's sample history (ring of 12), int/float by bit pattern
+├── scan_classify.h    Rule classifier per cell + structural pass (vec3 runs, pitch after the vector)
+├── patterns.h         Config constants, value ranges, category enum
+├── memory.cpp/.h      Memory access layer (RPM, regions, exports, sections)
+├── veh_trap.cpp/.h    Guard-page trapping + VEH to identify engine-touched pages
+├── calibration.cpp/.h Per-category observed value ranges
+├── hot_tracker.cpp/.h Fast polling of top candidates (dedicated thread, 100 ms)
+├── ce_engine.cpp/.h   Cheat Engine cooperation via Temp files
+└── output.cpp/.h      Text report generation, atomic write via MoveFileExW
+```
+
+### Scan Cycle
+
+Each cycle performs:
+
+1. **Refresh heap map** — `VehTrap::RefreshHeapRanges()` walks the process heaps; those pages are never sampled and never guarded
+2. **Sample** — one read of every committed private region: the stack (the region after a `PAGE_GUARD` page) and heap chunks are skipped; each 4-byte word in a category range becomes a `Cell` and gets one sample
+3. **Classify, pass 1** — every cell with a full-enough history is judged on its own 12 samples (holds between drops, changes every sample, int that only rises…) and its ±4-byte twins
+4. **Classify, pass 2 (structural)** — hits are sorted by address; a run of three adjacent moving floats is a vec3, the moving float in the ±90 band right after it is the pitch, every other moving float is demoted; then each hit gains +5 per other core field within ±0x40 (max 4) and loses 15 when it has at most one neighbour
+5. **Rank** — per category by confidence, then by number of structural neighbours, then by sample count, then by address
+6. **Stop check** — once every cell holds a full history (`kMinScanCycles`), the scan ends when the health/ammo/position winners are ≥80% and keep the same address for `kStableCyclesToStop` cycles (`all_founded: true`)
+
+### Confidence System
+
+- Each rule gives a base score: health with a constant twin 95, without 70; stamina 90/70; ammo 95/75; gold 90/75; vec3 85; yaw 85; pitch 85 (70 when the vector is elsewhere); a constant speed setting 45
+- Structural pass: +5 per other core field within ±0x40 (capped at 4), −15 for a hit with at most one neighbour; the total is capped at 99
+- A constant float is filed under **every** speed band it fits (1.0 is a run speed, a game speed and a jump height all at once); the value alone cannot pick one
+- VEH-trapped pages −30%, guard pages −40%
+- CE verification grants up to +25% (`kCEConfidenceBonus`)
+- Only candidates ≥ `kMinConfidenceWrite` (60) are written
+
+## `06 // CONFIGURATION`
+
+All parameters live in `src/patterns.h` and can be tuned before building:
+
+| Constant | Default | Description |
+|:---|:---:|:---|
+| `kIncrementalScan` | `true` | After cycle 1, scan hot regions + 25% random regions |
+| `kScanIntervalMs` | `5000` | Delay between scan cycles |
+| `kMaxCandidatesPerCategory` | `96` | Max retained candidates per category |
+| `kMinScanCycles` | `6` | Minimum cycles before early stop is allowed |
+| `kMaxScanCycles` | `60` | Hard stop after this many cycles |
+| `kStableCyclesToStop` | `3` | Stable cycles required to signal `allFounded` |
+| `kScanThreads` | `4` | Parallel scan threads |
+| `kReadChunk` | `0x10000` | Memory read chunk size |
+| `kMaxRegionScanBytes` | `0x80000` | Max bytes scanned per region |
+| `kMaxHotRegions` | `32` | Max retained hot regions |
+| `kMaxPointerHops` | `5` | Pointer chain depth |
+| `kPointerMaxOffset` | `0x2000` | Max pointer-to-target distance |
+| `kMaxBFSNodes` | `100000` | BFS node cap for chain search |
+| `kMinConfidenceWrite` | `60` | Minimum confidence to appear in the report |
+| `kSingleWinnerConf` | `95` | Single-candidate line score |
+| `kCalibrationCycles` | `3` | Cycle at which calibration starts |
+| `kHotTrackerMs` | `100` | Fast-poll interval for top candidates |
+| `kHotTrackerMinConf` | `70` | Minimum confidence to enter the hot tracker |
+| `kPointerChainMinConf` | `60` | Minimum confidence for chain checks |
+| `kCEPollMs` | `2000` | CE result-file poll interval |
+| `kCEConfidenceBonus` | `25` | CE verification bonus |
+| `kTrapIPThreshold` | `5` | Distinct IPs on a page to flag it as a trap |
+| `kTrapWatchMs` | `400` | Trap-page watch duration |
+| `kEntityPairMinDist` | `0x100` | Min entity-pair distance (enemy ESP) |
+| `kEntityPairMaxDist` | `0x10000` | Max entity-pair distance |
+
+### Value Ranges (Heuristic)
+
+| Range | Bounds |
+|:---|:---|
+| `kHealthRange` | 1.0 – 2000.0 (float) |
+| `kStaminaRange` | 1.0 – 500.0 |
+| `kRunSpeedRange` | 1.0 – 20.0 |
+| `kAnglePitch` | −90 – +90 |
+| `kAngleYaw` | −360 – +360 |
+| `kJumpRange` | 1.0 – 100.0 |
+| `kStealthRange` | 0.0 – 1.0 |
+| `kRecoilRange` | 0.0 – 5.0 |
+| `kAmmoRange` | 0 – 9999 (int) |
+| `kGoldRange` | 0 – 1,000,000,000 (int) |
+
+> Back up `patterns.h` before changing constants. Overly wide ranges raise the false-positive rate.
+
+## `07 // OUTPUT FILES`
+
+### Main report
+
+Path: `%LOCALAPPDATA%\<executable name without extension>_offsets.txt`
+
+### Cheat Engine helper files
+
+```text
+%LOCALAPPDATA%\Temp\offscanner_ce_help.lua     (generated script)
+%LOCALAPPDATA%\Temp\offscanner_ce_result.txt   (CE analysis result)
+```
+
+## `08 // USAGE GUIDE`
 
 ### Method 1: ASI Module
 
@@ -419,90 +639,64 @@ For environments using a compatible ASI Loader:
 2. Verify that the loader and target process use compatible x64 architectures.
 3. Launch the target application.
 4. Allow the application to run normally so the scanner can observe representative value changes.
-5. According to the original project documentation, the usual observation period is between **30 seconds and 10 minutes**.
-6. The `All Founded` message may appear when the process is complete.
+5. The usual observation period is between **30 seconds and 10 minutes**.
+6. The `All Founded` message appears when the scan completes.
 7. Check the generated report.
-
-Output location:
-
-```text
-%LOCALAPPDATA%\<executable name without extension>_offsets.txt
-```
-
-For example:
-
-```text
-%LOCALAPPDATA%\game_offsets.txt
-```
 
 ### Method 2: DLL Module in an Authorized Test Environment
 
 The DLL build is intended for analysis and test environments where module loading is permitted.
 
 - Verify that the module architecture matches the target process.
-- Ensure all required project dependencies are available.
 - Monitor module status and report generation through your authorized analysis environment.
+- Call `Shutdown` from an external loader to stop the scanner.
 - Once analysis is complete, inspect the report under `%LOCALAPPDATA%`.
 
 ### Method 3: Cheat Engine Assistance
 
-OffScanner also documents optional Cheat Engine-assisted analysis.
+OffScanner also supports optional Cheat Engine-assisted analysis:
 
-Helper file:
-
-```text
-%LOCALAPPDATA%\Temp\offscanner_ce_help.lua
-```
-
-Result file:
-
-```text
-%LOCALAPPDATA%\Temp\offscanner_ce_result.txt
-```
-
-According to the original project documentation:
-
-- The module generates a helper file.
-- CE analysis results are written to a separate text file.
-- OffScanner checks the result file every **2 seconds**.
-- External candidates may be merged with the scanner's internal results.
+- The module generates the helper file at cycle 2 (only when CE is running).
+- Run `offscanner_ce_help.lua` in CE via `Table → Run Script`.
+- CE analysis results are written to `offscanner_ce_result.txt`.
+- OffScanner checks the result file every **2 seconds** and merges external candidates.
 - If Cheat Engine is unavailable, the internal scanning process continues independently.
 
 > External analysis tools should only be used with processes and environments you are authorized to inspect.
 
-## `06 // SCAN CATEGORIES`
+## `09 // SCAN CATEGORIES`
 
 OffScanner categorizes candidates according to their observed memory behavior.
 
-| Category | Description |
-|:---|:---|
-| `health` | Health-related floating-point values |
-| `stamina` | Stamina-related values |
-| `ammo` | Ammunition-related value pairs |
-| `gold` | Currency-like integer values |
-| `decrease_int` | Integer values that decrease |
-| `increase_float` | Floating-point values that increase |
-| `position_vec3` | Three-dimensional position candidates |
-| `view_matrix` | Camera matrix candidates |
-| `angle_pitch` | Vertical camera angle |
-| `angle_yaw` | Horizontal camera angle |
-| `no_reload` | Reload-related candidates |
-| `no_recoil` | Recoil-related candidates |
-| `run_speed` | Movement speed candidates |
-| `game_speed` | Game timing candidates |
-| `god_mode` | Boolean candidates near health data |
-| `fly_mode` | Boolean candidates near position data |
-| `jump_height` | Jump-related floating-point candidates |
-| `invisible` | Visibility-related candidates |
-| `stealth` | Stealth-related values |
-| `no_fog` | Environment rendering candidates |
-| `no_grass` | Environment rendering candidates |
-| `enemy_esp` | Entity-position-related candidates |
+| Category | Description | Detection Method |
+|:---|:---|:---|
+| `health` | Health-related floating-point values | Decreasing float in 1–2000 |
+| `stamina` | Stamina-related values | Fast-decreasing float |
+| `ammo` | Ammunition-related value pairs | Int-pair pattern `cur<=max` |
+| `gold` | Currency-like integer values | Increasing int |
+| `decrease_int` | Integer values that decrease | Observed decrease |
+| `increase_float` | Floating-point values that increase | Observed increase |
+| `position_vec3` | Three-dimensional position candidates | 2- or 3-axis vec3 change |
+| `view_matrix` | Camera matrix candidates | Orthonormal 4x4 + Det≈1 |
+| `angle_pitch` | Vertical camera angle | Float change within ±90 |
+| `angle_yaw` | Horizontal camera angle | Float change within ±360 |
+| `no_reload` | Reload-related candidates | Value ≥1 with zero neighbor |
+| `no_recoil` | Recoil-related candidates | Small oscillating float |
+| `run_speed` | Movement speed candidates | Float change within 1–20 |
+| `game_speed` | Game timing candidates | Float near 1.0 |
+| `god_mode` | Boolean near health data | bool within ±16 bytes of Health |
+| `fly_mode` | Boolean near position data | bool within ±64 bytes of Position |
+| `jump_height` | Jump-related floats | float near Position |
+| `invisible` | Visibility-related candidates | bool farther from Health |
+| `stealth` | Stealth-related values | Float change within 0–1 |
+| `no_fog` | Environment rendering candidates | bool near ViewMatrix |
+| `no_grass` | Environment rendering candidates | bool farther from ViewMatrix |
+| `enemy_esp` | Entity-position-related candidates | Position pairs with plausible stride |
 
 > [!NOTE]
 > Category names represent behavioral classifications, not guaranteed identification of the actual game variable. Candidate accuracy depends on the target application and observed behavior.
 
-## `07 // OUTPUT FORMAT`
+## `10 // OUTPUT FORMAT`
 
 Example report structure:
 
@@ -515,22 +709,23 @@ Example report structure:
 # all_founded: true
 # ce_available: false
 
-health offset = 0x1A2B3C4 /96% (val=87.50)
-ammo offset = 0x2B4C5D8 /95% (val=24)
+health offset = 0x1A2B3C4 /96% (val=87.50)  # decreased
+ammo offset = 0x2B4C5D8 /95% (val=24)  # int pair (cur<=max)
 gold offset = 0x3C5D6E8 /71% (val=1250)
-position_vec3 offset = 0x6F8A9B0 /85%
+position_vec3 offset = 0x6F8A9B0 /85% (val=-104.23)
 view_matrix offset = 0x7A9BAC0 /80%
-angle_pitch offset = 0x8BACBD0 /62%
-angle_yaw offset = 0x9CBDCE0 /60%
+angle_pitch offset = 0x8BACBD0 /62% (val=-32.40)
+angle_yaw offset = 0x9CBDCE0 /60% (val=152.75)
 ```
 
 ### Understanding the Output
 
 | Field | Meaning |
 |:---|:---|
-| `offset` | Candidate offset relative to the main module base |
+| `offset` | Candidate offset relative to the main module base — heap candidates carry a `# heap-abs` note and report the absolute address |
 | `confidence` | Heuristic candidate confidence score |
 | `val` | Last observed value |
+| `# note` | Selection reason (decrease, increase, pattern, chain, trap, behavioral history…) |
 | `cycles` | Number of scan cycles |
 | `elapsed` | Reported scan duration |
 | `all_founded` | Scan completion indicator |
@@ -538,17 +733,16 @@ angle_yaw offset = 0x9CBDCE0 /60%
 
 ### Candidate Selection
 
-According to the original project documentation:
-
-- Candidates below 60% confidence are not written to the output file.
-- If a single candidate reaches 95% confidence or higher, only that candidate is recorded.
+- Candidates below **60%** confidence are not written to the output file.
+- If a single candidate reaches **95%** confidence or higher, only that candidate is recorded (a runner-up above 80% is included as a comment).
 - Otherwise, up to three candidates may be listed on the same line.
+- File writing is **atomic** (tmp + `MoveFileExW`); partial reports never hit the disk.
 
 > The sample values are illustrative and are not verified offsets for a specific game.
 
-## `08 // DETECTION & ACCURACY`
+## `11 // DETECTION & ACCURACY`
 
-The following ranges are documented in the original project guide. They are heuristic estimates, not independently benchmarked accuracy measurements.
+The following ranges are documented in the project guide. They are heuristic estimates, not independently benchmarked accuracy measurements.
 
 | Category | Confidence Estimate |
 |:---|:---:|
@@ -575,28 +769,21 @@ The following ranges are documented in the original project guide. They are heur
 
 > A confidence score does not prove that a candidate represents the intended variable. Independent validation is still required.
 
-## `09 // TROUBLESHOOTING`
+## `12 // TROUBLESHOOTING`
 
 | Problem | Suggested Check |
 |:---|:---|
-| No output file | Check module status and output write permissions |
-| Empty report | Verify that scanning completed |
+| No output file | Module status and write permissions under `%LOCALAPPDATA%` |
+| Empty report | Verify that scanning completed (minimum 6 cycles) |
 | Low confidence | Collect more representative observations |
-| Slow performance | Review incremental scan settings |
-| Missing CE results | Verify CE availability and helper file status |
-| Application crash | Check architecture compatibility and dependencies |
+| Slow performance | Disable `kIncrementalScan` or raise `kScanIntervalMs` |
+| Missing CE results | Verify CE availability and Lua script execution |
+| Application crash | Check x64 architecture compatibility and dependencies |
+| CMake build error | Match `-G` to your installed Visual Studio version |
 
-### Documented Configuration Parameters
+### Configuration Parameters
 
-The original guide references the following configuration names:
-
-```cpp
-kIncrementalScan
-kScanIntervalMs
-kMaxCandidatesPerCategory
-```
-
-Their actual defaults and supported ranges should be confirmed against the current source code. Back up the original configuration files before making changes.
+All constants with defaults and descriptions are documented in [section `06 // CONFIGURATION`](#06--configuration) and defined in `src/patterns.h`. Back up the file before making changes.
 
 ### Output File Is Not Created
 
@@ -607,39 +794,42 @@ Their actual defaults and supported ranges should be confirmed against the curre
 
 ### Slow or Unstable Performance
 
-- Review the Incremental Scan configuration.
-- Review scan interval settings in relation to system performance.
-- Keep the number of retained candidates within the documented project limits.
+- Review the Incremental Scan configuration (`kIncrementalScan`).
+- Increase `kScanIntervalMs` in relation to system performance.
+- Reduce the number of retained candidates (`kMaxCandidatesPerCategory`).
+- Tune the scan thread count (`kScanThreads`) to your CPU.
 
 ### Low Detection Confidence
 
-- Collect more representative runtime observations.
+- Collect more representative runtime observations (more cycles).
 - Compare detected values with actual application behavior.
-- Validate candidates using independent analysis tools.
+- Validate candidates using independent analysis tools (CE, x64dbg, ReClass).
 - Do not treat confidence scores as definitive results.
 
-## `10 // LIMITATIONS`
+## `13 // LIMITATIONS`
 
 - **No item-name identification:** The scanner reports behavioral categories, not necessarily the actual variable name.
 - **Initial accuracy:** First-cycle results are not guaranteed to be accurate.
 - **Boolean values:** Categories such as God, Fly, and Invisible may contain false positives.
-- **EnemyESP:** Detection is not precise and is documented as distance-based rather than based on an actual entity list.
+- **EnemyESP:** Detection is not precise and is based on position-pair distances rather than an actual entity list.
 - **Periodic sampling:** The tool does not install a real hook into the game's update loop. It samples values periodically.
 - **Version changes:** Application or game updates may invalidate previously identified candidates.
 - **Online environments:** The project is not intended to bypass anti-cheat systems or interfere with online services.
 - **Not a replacement for analysis tools:** OffScanner does not replace Cheat Engine, ReClass, or manual reverse engineering.
+- **Self-process only:** The module analyzes the process it is injected into (self-process) and has no external scanning capability.
 
-## `11 // QUICK START`
+## `14 // QUICK START`
 
-1. Choose the appropriate module format for your authorized test environment.
-2. Verify architecture compatibility and dependencies.
-3. Launch the target application in an offline environment.
-4. Allow enough runtime observations to be collected.
-5. Check the scan completion status.
-6. Open `%LOCALAPPDATA%\<game>_offsets.txt`.
-7. Independently validate the relevant candidates.
+1. Build with CMake + MSVC (section `04`).
+2. Choose the appropriate module format (ASI or DLL) for your authorized test environment.
+3. Verify architecture compatibility and dependencies.
+4. Launch the target application in an offline environment.
+5. Allow enough runtime observations to be collected (minimum 6 cycles ≈ 30 seconds).
+6. Check completion via the `All Founded` message or `GetStatus`.
+7. Open `%LOCALAPPDATA%\<game>_offsets.txt`.
+8. Independently validate the relevant candidates.
 
-## `12 // CONTRIBUTING`
+## `15 // CONTRIBUTING`
 
 Contributions and technical feedback are welcome.
 
@@ -656,7 +846,7 @@ When reporting an issue, include the operating system version, architecture, rep
 
 ---
 
-## `13 // PROJECT IDENTITY`
+## `16 // PROJECT IDENTITY`
 
 <div align="center">
 

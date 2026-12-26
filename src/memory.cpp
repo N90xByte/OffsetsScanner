@@ -23,17 +23,13 @@ bool ReadBytes(uintptr_t addr, void* buf, size_t n, size_t* got) {
     return r == n;
 }
 
-bool WriteBytes(uintptr_t addr, const void* buf, size_t n) {
-    SIZE_T w = 0;
-    return WriteProcessMemory(OpenTargetProcess(), (LPVOID)addr, buf, n, &w) && w == n;
-}
-
 bool ReadProcess(uintptr_t addr, void* buf, size_t n, size_t* got) {
     return ReadBytes(addr, buf, n, got);
 }
 
 bool WriteProcess(uintptr_t addr, const void* buf, size_t n) {
-    return WriteBytes(addr, buf, n);
+    SIZE_T w = 0;
+    return WriteProcessMemory(OpenTargetProcess(), (LPVOID)addr, buf, n, &w) && w == n;
 }
 
 std::vector<ModuleInfo> ListModules() {
@@ -117,6 +113,28 @@ uintptr_t GetSectionByName(uintptr_t moduleBase, const char* section, size_t* ou
         }
     }
     return 0;
+}
+
+std::vector<OwnedRegion> OwnedRegionTable() {
+    std::vector<OwnedRegion> out;
+    MEMORY_BASIC_INFORMATION mbi{};
+    uintptr_t addr = 0;
+    HANDLE h = OpenTargetProcess();
+    while (VirtualQueryEx(h, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+        if (mbi.State == MEM_COMMIT) {
+            OwnedRegion r;
+            r.base      = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            r.size      = mbi.RegionSize;
+            r.protect   = mbi.Protect;
+            r.type      = mbi.Type;
+            r.allocBase = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+            out.push_back(r);
+        }
+        uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= addr) break;
+        addr = next;
+    }
+    return out;
 }
 
 size_t ReadRegionChunked(uintptr_t addr, void* buf, size_t size) {
